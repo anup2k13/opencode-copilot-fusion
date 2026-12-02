@@ -24,6 +24,18 @@ export type Selection = "copilot" | "fusion" | "preferred" | "pinned" | "sticky"
 
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"]
 
+/** Version of the local routing policy (`POLICY`), reported as `policyVersion`. */
+export const POLICY_VERSION = "opencode-copilot-fusion/2"
+/** Version of the plan format, reported as `planVersion`. */
+export const PLAN_VERSION = "1"
+
+/** Stable short hash (FNV-1a, base 36) for identifiers that must not carry content. */
+export function stableHash(text: string): string {
+  let h = 2166136261
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619)
+  return (h >>> 0).toString(36)
+}
+
 export interface PhasePlanStep {
   kind: FusionPhaseKind
   role: "solver" | "judge" | "critic"
@@ -70,6 +82,10 @@ export interface FusionPlan {
   routeSource: "copilot" | "local"
   routingLatencyMs: number
   hint: string
+  planVersion?: string
+  policyVersion?: string
+  /** Hash of the Fusion pool the plan chose from. */
+  modelUniverseVersion?: string
 }
 
 /** A model reference with an optional effort, written `model#effort` (e.g. `gpt-6.2-sol#high`). */
@@ -101,6 +117,11 @@ export interface RouteInput {
   previousRoot?: string
   /** Model Copilot's `/auto` router selected for this prompt, when it answered. */
   routerModel?: string
+  /**
+   * The router's pick runs the main pass of every pattern unless a pin or preference names another
+   * model (discount billing). The other roles are then chosen around it, e.g. a judge from another family.
+   */
+  routerPrimary?: boolean
   hasImage: boolean
   /** Estimated prompt tokens, to keep each root phase within its model's context window. */
   promptTokens: number
@@ -113,6 +134,10 @@ export interface RouteInput {
   preferLocal?: boolean
   fusionId: string
   turnId: string
+  /** Synthetic model selected for the session (the picker entry, e.g. `fusion`). */
+  syntheticModel?: string
+  /** Routing policy (the `/auto` routing ID) that served the turn. */
+  policy?: string
   now?: () => number
 }
 
@@ -257,9 +282,22 @@ export class NoModelAvailableError extends Error {
 
 interface Chosen {
   model: PoolModel
+  /** Effort normalized to one the model supports. */
   effort?: ReasoningEffort
+  /** Effort as planned, before normalization (`primaryReasoningEffort`). */
+  planned?: ReasoningEffort
   selection: Selection
 }
+
+const choose = (model: PoolModel, wanted: ReasoningEffort | undefined, selection: Selection): Chosen => ({
+  model,
+  effort: clampEffort(model, wanted),
+  planned: model.effort ?? wanted,
+  selection,
+})
+
+/** A rule's role admits a model of its class or one step stronger. */
+const admits = (cls: ModelClass, m: PoolModel) => classRank(m.class) >= classRank(cls) && classRank(m.class) <= classRank(cls) + 1
 
 /**
  * A preferred model may fill a role when its class is the one the rule asks for or one step
@@ -273,7 +311,7 @@ function preferredFor(candidates: readonly PoolModel[], prefer: readonly ModelCh
     for (const choice of prefer) {
       const m = findModel(candidates, choice.model)
       if (m && !avoid.has(m.id) && fits(m) && (!otherFamily || m.family !== avoidFamily)) {
-        return { model: m, effort: clampEffort(m, choice.effort ?? spec.effort), selection: "preferred" }
+        return choose(m, choice.effort ?? spec.effort, "preferred")
       }
     }
   }
@@ -282,12 +320,12 @@ function preferredFor(candidates: readonly PoolModel[], prefer: readonly ModelCh
 
 function pinned(candidates: readonly PoolModel[], choice: ModelChoice | undefined, spec: RoleSpec | undefined): Chosen | undefined {
   const m = findModel(candidates, choice?.model)
-  return m ? { model: m, effort: clampEffort(m, choice?.effort ?? spec?.effort), selection: "pinned" } : undefined
+  return m ? choose(m, choice?.effort ?? spec?.effort, "pinned") : undefined
 }
 
 function byPolicy(candidates: readonly PoolModel[], spec: RoleSpec, opts: Parameters<typeof pickByClass>[2] = {}): Chosen | undefined {
   const m = pickByClass(candidates, spec.cls, opts)
-  return m ? { model: m, effort: clampEffort(m, spec.effort), selection: "fusion" } : undefined
+  return m ? choose(m, spec.effort, "fusion") : undefined
 }
 
 export function route(input: RouteInput): FusionPlan {
@@ -318,25 +356,41 @@ export function route(input: RouteInput): FusionPlan {
   if (review.length === 0) review.push(...root.filter((m) => !m.local))
 
   const pins = input.pins ?? {}
+  // The workflow the plan runs: the matched rule's, unless sticky root routing substitutes another.
+  let workflow = rule
   let selectedRuleId: string | undefined
 
   // Primary: a pin wins; then, for Single, Copilot's router pick (the discounted route); then a
   // preferred model; then the previous root model (warm cache); then policy.
-  let primary: Chosen | undefined = pinned(root, pins.primary, rule.primary)
-  if (!primary && rule.pattern === "single") {
+  let primary: Chosen | undefined = pinned(root, pins.primary, workflow.primary)
+  if (!primary && workflow.pattern === "single") {
     const pick = findModel(root, input.routerModel)
-    if (pick) primary = { model: pick, effort: clampEffort(pick, rule.primary.effort), selection: "copilot" }
+    if (pick) primary = choose(pick, workflow.primary.effort, "copilot")
   }
-  primary ??= preferredFor(root, input.prefer, rule.primary, new Set())
+  primary ??= preferredFor(root, input.prefer, workflow.primary, new Set())
+  if (!primary && input.routerPrimary) {
+    const pick = findModel(root, input.routerModel)
+    if (pick) primary = choose(pick, workflow.primary.effort, "copilot")
+  }
   if (!primary && input.previousRoot) {
     const previous = findModel(root, input.previousRoot)
-    const want = classRank(rule.primary.cls)
-    if (previous && classRank(previous.class) >= want && classRank(previous.class) <= want + 1) {
-      primary = { model: previous, effort: clampEffort(previous, rule.primary.effort), selection: "sticky" }
-      selectedRuleId = rule.id
+    if (previous && admits(workflow.primary.cls, previous)) {
+      primary = choose(previous, workflow.primary.effort, "sticky")
+    } else if (previous) {
+      // Sticky root routing: keep the previous root model by running the workflow of a stronger rule
+      // of this level that admits it (never a weaker one: a harder task must not stay on a weaker
+      // model). `ruleId` stays the matched rule; `selectedRuleId` names the substituted workflow.
+      const substitute = rules
+        .filter((r) => r.id !== rule.id && (!input.forcePattern || r.pattern === input.forcePattern) && classRank(r.primary.cls) > classRank(rule.primary.cls) && admits(r.primary.cls, previous))
+        .sort((a, b) => classRank(a.primary.cls) - classRank(b.primary.cls))[0]
+      if (substitute) {
+        workflow = substitute
+        selectedRuleId = substitute.id
+        primary = choose(previous, workflow.primary.effort, "sticky")
+      }
     }
   }
-  primary ??= byPolicy(root, rule.primary, { preferLocal: input.preferLocal && input.tier === "standard" })
+  primary ??= byPolicy(root, workflow.primary, { preferLocal: input.preferLocal && input.tier === "standard" })
   if (!primary) throw new NoModelAvailableError("No Copilot Fusion model is available for this request.")
 
   const used = new Set<string>([primary.model.id])
@@ -344,8 +398,8 @@ export function route(input: RouteInput): FusionPlan {
   let repair: Chosen | undefined
   let critics: CriticPlan[] | undefined
 
-  if (rule.pattern === "cascade") {
-    const spec = rule.judge ?? { cls: "capable" }
+  if (workflow.pattern === "cascade") {
+    const spec = workflow.judge ?? { cls: "capable" }
     judge =
       pinned(review, pins.judge, spec) ??
       preferredFor(review, input.prefer, spec, used, primary.model.family) ??
@@ -354,7 +408,7 @@ export function route(input: RouteInput): FusionPlan {
     // Escalation goes to a stronger model than the one that drafted.
     const p = primary.model
     const stronger = root.filter((m) => m.id !== p.id && (classRank(m.class) > classRank(p.class) || m.strength > p.strength))
-    const repairSpec = rule.repair ?? { cls: "capable" }
+    const repairSpec = workflow.repair ?? { cls: "capable" }
     repair =
       pinned(root, pins.repair, repairSpec) ??
       preferredFor(stronger, input.prefer, repairSpec, used) ??
@@ -363,8 +417,8 @@ export function route(input: RouteInput): FusionPlan {
     if (judge) used.add(judge.model.id)
   }
 
-  if (rule.pattern === "critique") {
-    const spec = rule.critics ?? { cls: "capable" as ModelClass, count: 1 }
+  if (workflow.pattern === "critique") {
+    const spec = workflow.critics ?? { cls: "capable" as ModelClass, count: 1 }
     const wanted = Math.max(1, Math.min(input.maxCritics ?? 3, spec.count))
     const chosen: Chosen[] = []
     for (const pin of pins.critics ?? []) {
@@ -396,18 +450,19 @@ export function route(input: RouteInput): FusionPlan {
     pickByClass(root, primary.model.class, { avoid: new Set([primary.model.id]) }) ??
     primary.model
 
-  const pattern = rule.pattern
+  const pattern = workflow.pattern
   const plan: FusionPlan = {
     contractVersion: 1,
     fusionId: input.fusionId,
     turnId: input.turnId,
-    syntheticModel: fusionTierRoutingIds[input.tier][0]!,
-    policy: fusionTierRoutingIds[input.tier][0]!,
+    syntheticModel: input.syntheticModel ?? "fusion",
+    policy: input.policy ?? fusionTierRoutingIds[input.tier][0]!,
     tier: input.tier,
     pattern,
     phasePlan: PHASE_PLANS[pattern](critics?.length ?? 0),
     primaryModel: primary.model.id,
-    primaryReasoningEffort: primary.effort,
+    // As planned; each phase normalizes it to a level its model supports.
+    primaryReasoningEffort: primary.planned,
     primarySelection: primary.selection,
     judgeModel: judge?.model.id,
     judgeReasoningEffort: judge?.effort,
@@ -431,6 +486,9 @@ export function route(input: RouteInput): FusionPlan {
     routeSource: input.routerModel ? "copilot" : "local",
     routingLatencyMs: 0,
     hint: "",
+    planVersion: PLAN_VERSION,
+    policyVersion: POLICY_VERSION,
+    modelUniverseVersion: stableHash(fusionPool.map((m) => m.id).sort().join(",")),
   }
   plan.hint = describePlan(plan, input.pool)
   plan.routingLatencyMs = (input.now?.() ?? Date.now()) - start

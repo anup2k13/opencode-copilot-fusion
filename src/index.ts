@@ -10,7 +10,7 @@ import { ModelHealth } from "./core/health.ts"
 import { FusionLanguageModel, COMMAND_MARK, KIND_HEADER, type FusionDeps } from "./core/fusion-model.ts"
 import { findModel } from "./core/router.ts"
 import { SessionStore } from "./core/state.ts"
-import { fusionModelName, fusionTierDescription, selectableFusionTiers, tiersForPlan, type CopilotPlan, type FusionTier } from "./core/tiers.ts"
+import { availableFusionTiers, fusionModelName, fusionTierDescription, type AutoTierMetadata, type CopilotPlan, type FusionTier } from "./core/tiers.ts"
 import { CopilotClient, type CapiModel, type CopilotAuth } from "./copilot/client.ts"
 import { anchorModelId, BASE_MODEL_ID, parseOptions, type RawOptions } from "./options.ts"
 import { buildPool, conservativeLimits } from "./pool.ts"
@@ -22,9 +22,11 @@ const PACKAGE = "aisdk:opencode-copilot-fusion"
 const VERSION = "0.1.0"
 const POOL_REFRESH_MS = 30 * 60_000
 
-function copilotBaseURL(metadata: Record<string, unknown> | undefined): string {
+/** The Copilot API base: the connection's, else the one Copilot reports for the account, else the enterprise or public host. */
+function copilotBaseURL(metadata: Record<string, unknown> | undefined, discovered?: string): string {
   const endpoint = metadata?.apiEndpoint
   if (typeof endpoint === "string" && endpoint) return endpoint.replace(/\/+$/, "")
+  if (discovered) return discovered
   const enterprise = metadata?.enterpriseUrl
   if (typeof enterprise === "string" && enterprise) return `https://copilot-api.${enterprise.replace(/^https?:\/\//, "").replace(/\/$/, "")}`
   return "https://api.githubcopilot.com"
@@ -36,10 +38,13 @@ export default Plugin.define({
     const opts = parseOptions(ctx.options as RawOptions)
     const settings = () => opts.settings
 
-    // Sign in: an explicit token, else OpenCode's GitHub Copilot connection.
+    const live: { capi?: CapiModel[]; plan: CopilotPlan; autoTiers?: AutoTierMetadata; apiEndpoint?: string; loadedAt: number } = { plan: opts.plan ?? "unknown", loadedAt: 0 }
+
+    // Sign in: an explicit token, else OpenCode's GitHub Copilot connection. Business and Enterprise
+    // accounts are served from their own API host, which `copilot_internal/user` reports.
     const auth = async (): Promise<CopilotAuth | undefined> => {
       const token = opts.token ?? process.env.COPILOT_FUSION_TOKEN ?? process.env.COPILOT_GITHUB_TOKEN
-      if (token) return { token, baseURL: opts.baseURL ?? "https://api.githubcopilot.com" }
+      if (token) return { token, baseURL: opts.baseURL ?? live.apiEndpoint ?? "https://api.githubcopilot.com" }
       const connection = await ctx.integration.connection.active("github-copilot").catch(() => undefined)
       if (!connection) return undefined
       const credential = (await ctx.integration.connection.resolve(connection).catch(() => undefined)) as
@@ -49,17 +54,20 @@ export default Plugin.define({
       const value = credential.type === "oauth" ? (credential.refresh ?? credential.access) : credential.key
       if (!value) return undefined
       const enterprise = typeof credential.metadata?.enterpriseUrl === "string" ? credential.metadata.enterpriseUrl : undefined
-      return { token: value, baseURL: opts.baseURL ?? copilotBaseURL(credential.metadata), enterpriseUrl: enterprise }
+      return { token: value, baseURL: opts.baseURL ?? copilotBaseURL(credential.metadata, live.apiEndpoint), enterpriseUrl: enterprise }
     }
 
     const client = new CopilotClient(auth, { userAgent: `opencode-copilot-fusion/${VERSION} opencode/${ctx.app.version}`, endpoint: opts.endpoint })
-    const live: { capi?: CapiModel[]; plan: CopilotPlan; loadedAt: number } = { plan: opts.plan ?? "unknown", loadedAt: 0 }
     let pool = buildPool(undefined, opts)
 
     const refresh = async () => {
-      const [capi, plan] = await Promise.all([client.models().catch(() => undefined), opts.plan ? Promise.resolve({ plan: opts.plan }) : client.plan().catch(() => ({ plan: "unknown" as const }))])
+      // The account (plan, API host) first: the model list and tier metadata come from that host.
+      const account = await client.plan().catch(() => ({ plan: "unknown" as const, apiEndpoint: undefined }))
+      if (account.apiEndpoint) live.apiEndpoint = account.apiEndpoint
+      live.plan = opts.plan ?? account.plan
+      const [capi, autoTiers] = await Promise.all([client.models().catch(() => undefined), client.autoTiers()])
       if (capi?.length) live.capi = capi
-      live.plan = plan.plan
+      live.autoTiers = autoTiers
       live.loadedAt = Date.now()
       pool = buildPool(live.capi, opts)
       await ctx.provider.reload()
@@ -87,7 +95,8 @@ export default Plugin.define({
       sessions,
       health,
       plan: () => live.plan,
-      command: (input) => runCommand({ ...input, sessions, settings: settings(), plan: live.plan }),
+      autoTiers: () => live.autoTiers,
+      command: (input) => runCommand({ ...input, sessions, settings: settings(), plan: live.plan, autoTiers: live.autoTiers }),
       // COPILOT_FUSION_DEBUG=<file> appends every Fusion event as a JSON line.
       onEvent: process.env.COPILOT_FUSION_DEBUG
         ? (sessionID, event) => {
@@ -104,12 +113,12 @@ export default Plugin.define({
       return m
     }
 
-    // The provider and its picker entries.
+    // The provider and its picker entries. The plan and the server's tier metadata decide which
+    // effort levels exist; Max also needs a frontier model in the pool.
     const availableTiers = (): FusionTier[] => {
-      const byPlan = tiersForPlan(live.plan)
       const hasFrontier = pool.some((m) => m.inFusionPool && m.class === "frontier")
       const userPool = !!opts.allowlist?.length
-      return selectableFusionTiers.filter((t) => byPlan.includes(t) && (t !== "max" || hasFrontier || userPool))
+      return availableFusionTiers(live.plan, live.autoTiers).filter((t) => t !== "max" || hasFrontier || userPool)
     }
     const entry = (id: string, name: string) => {
       const providerID = Provider.ID.make(PROVIDER_ID)

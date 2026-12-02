@@ -55,7 +55,9 @@ The **GitHub Copilot Fusion** provider adds:
 | `copilot-fusion/fusion-claude-opus-5.5` · Copilot Fusion · Claude Opus 5.5 (high) | Claude Opus 5.5 at high effort | same |
 
 The variants are Fusion's effort levels. Your Copilot plan decides which appear: High and Max need Copilot
-Pro+, Max, Business or Enterprise. Max is hidden when none of its frontier models are enabled for you.
+Pro+, Max, Business or Enterprise. When Copilot advertises its routing preferences for your account (Auto tier
+metadata), a level it disables or hides is not offered either. Max is hidden when none of its frontier models are
+enabled for you.
 
 ```bash
 opencode run -m "copilot-fusion/fusion#max" "Find the root cause of the deadlock in src/db/pool.ts and fix it"
@@ -108,14 +110,24 @@ Copilot's verdict shape: `assessment` (approve or revise), `score` out of 5, `fe
 final response is shown. Edits a discarded draft already made in your workspace are not undone; review them
 before you commit.
 
+A first pass is committed without review, as Copilot does, when it only read (`read_only_first_pass`), when
+you changed the effort level while it ran (`selection_changed`), or when it left background work running
+(`awaiting_background_work`; detected from tool calls with `background: true`, so the work's completion
+continues the conversation). Interrupting a turn, or sending a new message while it works, ends it as cancelled
+(`user_halted`).
+
 Between prompts, Fusion keeps the conversation on the same model whenever possible, so the prompt cache stays
 warm. A Single route is reused for follow-ups until the task's capability profile drifts. An orchestrated route
-is evaluated again on the next prompt, and keeps the previous root model when the new rule allows it.
-Compaction is a cache boundary, so the next prompt routes again. Subagent sessions run Single: Fusion works
-separately from subagents and doesn't start them.
+is evaluated again on the next prompt, and keeps the previous root model when the new rule allows it. When the
+new rule does not, Fusion may run the workflow of a stronger rule of the same level that admits that model
+(sticky root routing; the plan names it as `selectedRuleId`). It never keeps a weaker model for a harder task.
+Compaction is routed as its own turn: it stays on the conversation's model, which holds the cache, unless the
+last route recommended rerouting compaction or the model no longer fits; the next prompt routes again.
+Subagent sessions run Single: Fusion works separately from subagents and doesn't start them.
 
 A failing model is cooled down (real-time health), and a failed phase degrades once to the deterministic
-fallback model (the LTS model, GPT-5.3-Codex, when available).
+fallback model (the LTS model, GPT-5.3-Codex, when available). When Copilot's router cannot route a turn, the
+fallback model runs the turn instead (`session.fusion_route_failed` names it).
 
 ## Billing and the Fusion discount
 
@@ -129,11 +141,14 @@ So "always my model" and "always discounted" cannot both be guaranteed. Choose w
 
 | `billing` | Main pass on a model of choice (anchor, pin, preference) | Other roles | When Copilot's router is down |
 | --- | --- | --- | --- |
-| `"discount"` (default) | Runs when the router picks it, or a legacy Auto session (`POST /models/session`) covers it. Otherwise the router's pick runs, and the footer says so. | Every role is bound to a router-picked model before the workflow is announced | Fails the request rather than send an unrouted one |
+| `"discount"` (default) | Runs when the router picks it, or a legacy Auto session (`POST /models/session`) covers it. Otherwise the router's pick runs, and the footer says so. | Every role is bound to a router-picked model before the workflow is announced; reviewers are chosen around the router's main-pass pick | Runs the fallback model when a legacy Auto session covers it; otherwise fails the request rather than send an unrouted one |
 | `"choice"` | Always runs. Copilot-routed only when the router happened to pick it; otherwise standard rate. | Fusion's policy picks | Falls back to local routing |
 
-The plugin never sends a session token with a model other than the one it was minted for. The footer marks
-each call `Copilot-routed` or `standard rate`, so check a few requests against your GitHub billing page.
+The plugin never sends a session token with a model other than the one it was minted for, or with another
+effort level's calls than the one it was minted under. The footer marks each call `Copilot-routed` or
+`standard rate`, so check a few requests against your GitHub billing page. The `/fusion` cost estimate applies
+the promotion Copilot attaches to the effort level's routing preference when it advertises one, and the
+documented 30% for paid plans otherwise.
 
 `scripts/probe-discount.ts` checks your account without billing anything (no chat requests). It reports which
 models are in your Fusion pool, the tiers and promotions your account sees, which models each tier's router
@@ -175,17 +190,20 @@ implements the documented behavior.
 | Copilot Fusion behavior | This plugin |
 | --- | --- |
 | Effort levels Standard, High, Max; Fast for inline chat only | Same. Picker variants; Fast only for titles |
-| Effort levels by plan (High/Max: Pro+, Max, Business, Enterprise) | Same, from `copilot_internal/user` |
+| Effort levels by plan (High/Max: Pro+, Max, Business, Enterprise) | Same, from `copilot_internal/user`, narrowed by the server's Auto tier metadata (enabled, picker-visible) |
+| Effort level bound to a server routing preference (High: `hydrafusion`, falling back to Auto `intelligence`) | The server's bindings from its Auto tier metadata when advertised, else the built-in ones; the plan's `policy` names the routing ID that answered |
 | Max unavailable when its frontier models are disabled | Max hidden when the pool has no frontier model |
 | Execution patterns Single, Cascade, Critique, chosen per prompt | Same, with Copilot's phase kinds (primary, judge, repair, draft, critic, revision, follow-up) |
 | Capability signals: reasoning, code generation, debugging, tool use | Router `hydra_scores` when available, local estimate otherwise |
-| Routing on real-time health and availability | Cooldown for failing models; deterministic fallback phase |
-| Routing along cache boundaries; main conversation kept on one model | Follow-up reuse, sticky root model, reroute after compaction or complexity drift |
+| Routing on real-time health and availability | Cooldown for failing models; deterministic fallback phase; fallback model when routing fails |
+| Routing along cache boundaries; main conversation kept on one model | Follow-up reuse, sticky root model (with workflow substitution, `selectedRuleId`), compaction on the conversation's model, reroute after compaction or complexity drift |
+| HydraFusion session events (`@microsoft/copilot-sdk`) | Same names and fields: Single reports completed, failed or cancelled; staged patterns report failures and cancellations per phase; phase activity (`model_output`, `tool_started`, `tool_completed`) without content; judge and critic verdicts; token totals |
+| First pass committed unreviewed: `read_only_first_pass`, `selection_changed`, `awaiting_background_work`, `user_halted` | Same reasons |
 | Assisting models get only the context they need | Reviewers get task, actions and draft, no tools |
 | Progress of each step and its model; only the final response shown | Progress as reasoning; drafts held back; discarded drafts not shown |
 | Hover the effort level to see the models used | Footer under every answer, and `/fusion` |
 | Context window: the most conservative among its models | Same |
-| Billed per model at its rate; 30% promotion on paid plans through 2026-12-31 | Billed by GitHub; Copilot-routed calls carry the router's session token |
+| Billed per model at its rate; 30% promotion on paid plans through 2026-12-31 | Billed by GitHub; Copilot-routed calls carry the router's session token, kept per effort level; promotions from the server's tier metadata when advertised |
 | Model pool from Copilot, changes over time, excludes policy-disabled models | Pool from `/models` (`billing.auto_discount` marks the Fusion pool), refreshed every 30 minutes |
 | Local models (MAI-Code-1.1-Flash, Qwen3.8 Flash Next) for Standard only | `local` option, Standard only |
 | `--model fusion --fusion-tier <tier>`; managed `fusionTier` | `-m copilot-fusion/fusion#<tier>`; `defaultTier` option |
@@ -201,13 +219,19 @@ Differences to know about:
   calls is not public. In `discount` mode the plugin asks the router for each role, so every call carries a
   token for its own model.
 - **Models of choice** (anchors, pins, preferences, allowlists) are an addition; Copilot Fusion has no such option.
+- **Usage is estimated.** Copilot reports each call's cost in AI units (`totalNanoAiu`); the plugin reports token
+  totals and a cost estimate from the models' published prices instead, so its events leave `totalNanoAiu` out.
+- **Background work** is recognized from tool calls that pass `background: true` (or `run_in_background`), not from
+  the runtime's job list.
+- **Auto tier metadata** is read from `GET /meta` (or an `auto` block in `/models`) when the server provides it;
+  without it, the built-in bindings and the plan table apply.
 - **`/fusion` is a TUI command.** `opencode run` does not run slash commands.
 
 ## Development
 
 ```bash
 npm install
-bun test                     # unit tests: router, workflows, billing modes, history cleaning
+bun test                     # unit tests: router, workflows, billing modes, event contract, tiers, history cleaning
 npx tsc --noEmit
 OPENCODE_BIN=$(which opencode) test/e2e/run.sh "copilot-fusion/fusion#max" "find the root cause of the deadlock"
 ```

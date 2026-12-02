@@ -1,6 +1,7 @@
 /**
  * A stand-in for the Copilot API, for end-to-end runs of OpenCode with this plugin.
- * Serves /models, /auto and streaming /chat/completions, and logs every model request.
+ * Serves /models, /meta (Auto tier metadata), /auto and streaming /chat/completions, and logs every
+ * model request.
  *
  *   bun test/e2e/mock-copilot.ts <port> <log-file>
  */
@@ -51,6 +52,18 @@ Bun.serve({
     const url = new URL(req.url)
     if (req.headers.get("authorization") !== "Bearer test-token") return new Response("unauthorized", { status: 401 })
     if (url.pathname === "/models") return Response.json({ data: MODELS })
+    if (url.pathname === "/meta")
+      return Response.json({
+        auto: {
+          default_tier: "balance",
+          tiers: [
+            { id: "balance", type: "auto", fusion_tier: "standard", status: { enabled: true } },
+            { id: "hydrafusion", type: "fusion", fusion_tier: "high", status: { enabled: true } },
+            { id: "intelligence", type: "auto", status: { enabled: true } },
+            { id: "hydrafusion-max", type: "fusion", fusion_tier: "max", status: { enabled: true }, billing: { promo: { discount_percent: 30, ends_at: "2027-01-01T00:00:00Z" } } },
+          ],
+        },
+      })
     if (url.pathname === "/auto") {
       const body = (await req.json()) as { prompt: string; tier?: string }
       const model = pick(body.prompt, body.tier ?? "balance")

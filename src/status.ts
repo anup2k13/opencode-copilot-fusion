@@ -6,7 +6,7 @@ import { formatDuration } from "./core/events.ts"
 import type { FusionSettings } from "./core/fusion-model.ts"
 import { findModel, parseChoice } from "./core/router.ts"
 import type { SessionStore, TurnRecord } from "./core/state.ts"
-import { fusionModelName, fusionPromoDiscount, fusionTierLabel, type CopilotPlan } from "./core/tiers.ts"
+import { fusionModelName, fusionPromoDiscount, fusionTierLabel, promoFor, type AutoTierMetadata, type CopilotPlan } from "./core/tiers.ts"
 
 const usd = (n: number) => (n === 0 ? "$0" : n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(3)}`)
 const tok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
@@ -31,6 +31,8 @@ export interface CommandContext {
   sessions: SessionStore
   settings: FusionSettings
   plan: CopilotPlan
+  /** Server-advertised routing preferences, for the promotion that applies. */
+  autoTiers?: AutoTierMetadata
 }
 
 export const HELP = `**/fusion** — Copilot Fusion
@@ -72,8 +74,10 @@ export async function runCommand(c: CommandContext): Promise<string> {
     }
     default: {
       const anchor = c.settings.anchors[c.modelId]
+      const promo = promoFor(state.tier ?? c.settings.defaultTier, c.autoTiers)
+      const discount = fusionPromoDiscount(c.plan, Date.now(), promo)
       const head = [
-        `**Copilot Fusion** · billing: ${c.settings.billing} · plan: ${c.plan}${fusionPromoDiscount(c.plan) ? ` (Fusion promotion: ${Math.round(fusionPromoDiscount(c.plan) * 100)}% off routed calls)` : ""}`,
+        `**Copilot Fusion** · billing: ${c.settings.billing} · plan: ${c.plan}${discount ? ` (Fusion promotion: ${Math.round(discount * 100)}% off routed calls${promo?.message ? `: ${promo.message}` : ""})` : ""}`,
         anchor ? `Main pass model of choice for this picker entry: **${findModel(c.pool, anchor.model)?.name ?? anchor.model}**${anchor.effort ? ` (${anchor.effort})` : ""}` : "",
         state.pin ? `Pinned for this session: **${state.pin}**` : "",
         state.followUpModel ? `Conversation model (kept for cache): ${findModel(c.pool, state.followUpModel)?.name ?? state.followUpModel}${state.tier ? ` · last effort level: ${fusionTierLabel[state.tier]}` : ""}` : "",

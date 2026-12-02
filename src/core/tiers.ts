@@ -105,7 +105,125 @@ export function normalizePlan(value: unknown): CopilotPlan {
 /** Paid plans get the Fusion promotional discount on model costs through 2026-12-31. */
 export const FUSION_PROMO = { discount: 0.3, until: Date.parse("2027-01-01T00:00:00Z") }
 
-export function fusionPromoDiscount(plan: CopilotPlan, now = Date.now()): number {
+/**
+ * Discount on routed calls. A promotion the server attached to the effort level's routing
+ * preference wins; without one, the documented promotion for paid plans applies.
+ */
+export function fusionPromoDiscount(plan: CopilotPlan, now = Date.now(), promo?: AutoTierPromo): number {
+  if (promo) {
+    const active = promo.discountPercent > 0 && (promo.startsAt === undefined || now >= promo.startsAt) && (promo.endsAt === undefined || now < promo.endsAt)
+    return active ? promo.discountPercent / 100 : 0
+  }
   if (now >= FUSION_PROMO.until) return 0
   return plan === "free" || plan === "student" ? 0 : FUSION_PROMO.discount
+}
+
+/**
+ * Server-advertised routing preferences, the account-bound Auto tier metadata Copilot clients
+ * read (Copilot SDK `AutoTierMetadata`): which preferences exist, which Fusion effort level each
+ * serves, whether the account may use it, and any promotion attached to it.
+ */
+export interface AutoTierPromo {
+  /** 0-100. 0 or absent: an announcement only, no discount. */
+  discountPercent: number
+  /** UNIX ms. Absent: already started. */
+  startsAt?: number
+  /** UNIX ms. Absent: open-ended. */
+  endsAt?: number
+  message?: string
+}
+
+export interface AutoTierDescriptor {
+  /** Routing ID sent unchanged as `tier` on `POST /auto`. */
+  id: string
+  /** Fusion effort level this preference serves, when it serves one. */
+  fusionTier?: FusionTier
+  enabled: boolean
+  pickerVisible: boolean
+  promo?: AutoTierPromo
+}
+
+export interface AutoTierMetadata {
+  defaultTier?: string
+  tiers: AutoTierDescriptor[]
+}
+
+const str = (v: unknown) => (typeof v === "string" && v ? v : undefined)
+const time = (v: unknown) => {
+  const t = typeof v === "string" ? Date.parse(v) : typeof v === "number" ? v : NaN
+  return Number.isFinite(t) ? t : undefined
+}
+
+/** Reads Auto tier metadata in either wire casing (`fusion_tier` or `fusionTier`); undefined when absent. */
+export function parseAutoTierMetadata(raw: unknown): AutoTierMetadata | undefined {
+  if (!raw || typeof raw !== "object") return undefined
+  const r = raw as Record<string, unknown>
+  const auto = (r.auto && typeof r.auto === "object" ? r.auto : r) as Record<string, unknown>
+  if (!Array.isArray(auto.tiers)) return undefined
+  const tiers: AutoTierDescriptor[] = []
+  for (const item of auto.tiers) {
+    if (!item || typeof item !== "object") continue
+    const t = item as Record<string, unknown>
+    const id = str(t.id)
+    if (!id) continue
+    const status = (t.status && typeof t.status === "object" ? t.status : {}) as Record<string, unknown>
+    const billing = (t.billing && typeof t.billing === "object" ? t.billing : {}) as Record<string, unknown>
+    const p = billing.promo && typeof billing.promo === "object" ? (billing.promo as Record<string, unknown>) : undefined
+    const percent = p ? (p.discountPercent ?? p.discount_percent) : undefined
+    tiers.push({
+      id,
+      fusionTier: normalizeFusionTier(t.fusionTier ?? t.fusion_tier) ?? aliases[id.toLowerCase()],
+      enabled: status.enabled !== false,
+      pickerVisible: (status.pickerVisible ?? status.picker_visible) !== false,
+      promo: p
+        ? {
+            discountPercent: typeof percent === "number" && Number.isFinite(percent) ? percent : 0,
+            startsAt: time(p.startsAt ?? p.starts_at),
+            endsAt: time(p.endsAt ?? p.ends_at),
+            message: str(p.message),
+          }
+        : undefined,
+    })
+  }
+  return tiers.length ? { defaultTier: str(auto.defaultTier ?? auto.default_tier), tiers } : undefined
+}
+
+/**
+ * The `/auto` routing IDs to try for an effort level, in order: the server's enabled bindings
+ * first, then the built-in ones it does not list as disabled (High falls back to `intelligence`).
+ */
+export function routingIdsFor(tier: FusionTier, meta?: AutoTierMetadata): string[] {
+  const builtIn = fusionTierRoutingIds[tier]
+  if (!meta) return [...builtIn]
+  const served = meta.tiers.filter((t) => t.fusionTier === tier)
+  const ids = served.filter((t) => t.enabled).map((t) => t.id)
+  for (const id of builtIn) {
+    if (ids.includes(id)) continue
+    const listed = meta.tiers.find((t) => t.id === id)
+    if (!listed || listed.enabled) ids.push(id)
+  }
+  return ids
+}
+
+/** The server's promotion for an effort level, when it attached one. */
+export function promoFor(tier: FusionTier | undefined, meta?: AutoTierMetadata): AutoTierPromo | undefined {
+  if (!tier || !meta) return undefined
+  const ids = routingIdsFor(tier, meta)
+  return meta.tiers.find((t) => t.promo && (t.fusionTier === tier || ids[0] === t.id))?.promo
+}
+
+/**
+ * Effort levels to offer in the picker. The plan decides first (docs: High and Max need Pro+, Max,
+ * Business or Enterprise); server metadata, when it describes a level, can hide it or disable it.
+ */
+export function availableFusionTiers(plan: CopilotPlan, meta?: AutoTierMetadata): FusionTier[] {
+  const byPlan = tiersForPlan(plan)
+  return selectableFusionTiers.filter((tier) => {
+    if (!byPlan.includes(tier)) return false
+    if (!meta || tier === "standard") return true
+    const own = meta.tiers.filter((t) => t.fusionTier === tier)
+    if (!own.length) return true
+    if (own.every((t) => !t.pickerVisible)) return false
+    return routingIdsFor(tier, meta).length > 0
+  })
 }
