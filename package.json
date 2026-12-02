@@ -1,0 +1,43 @@
+{
+  "name": "opencode-copilot-fusion",
+  "version": "0.1.0",
+  "description": "GitHub Copilot Fusion for OpenCode: per-prompt model routing with Single, Cascade and Critique execution patterns across your Copilot models.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "github-copilot",
+    "copilot-fusion",
+    "model-router"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "e2e": "test/e2e/run.sh"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "3.0.146",
+    "@ai-sdk/openai": "3.0.147",
+    "@ai-sdk/openai-compatible": "2.0.96",
+    "@ai-sdk/provider": "3.0.19"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.4.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.4.3",
+    "@types/bun": "1.3.4",
+    "effect": "4.1.0",
+    "typescript": "5.9.3"
+  }
+}
