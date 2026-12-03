@@ -19,9 +19,26 @@ export interface PhaseUsage {
   reasoningTokens: number
   /** Estimated USD at the model's standard rate, before discounts. */
   cost: number
+  /** Copilot's charge, in nano-AIU (`copilot_usage.total_nano_aiu`), summed over the calls that reported one. */
+  nanoAiu: number
+  /** Calls that reported a charge. */
+  billedRequests: number
+  /** Estimated standard-rate USD of the calls that reported no charge. */
+  unbilledCost: number
 }
 
-export const emptyUsage = (): PhaseUsage => ({ requestCount: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, cost: 0 })
+export const emptyUsage = (): PhaseUsage => ({
+  requestCount: 0,
+  inputTokens: 0,
+  outputTokens: 0,
+  cachedTokens: 0,
+  cacheWriteTokens: 0,
+  reasoningTokens: 0,
+  cost: 0,
+  nanoAiu: 0,
+  billedRequests: 0,
+  unbilledCost: 0,
+})
 
 export function addUsage(into: PhaseUsage, from: PhaseUsage): PhaseUsage {
   into.requestCount += from.requestCount
@@ -31,7 +48,38 @@ export function addUsage(into: PhaseUsage, from: PhaseUsage): PhaseUsage {
   into.cacheWriteTokens += from.cacheWriteTokens
   into.reasoningTokens += from.reasoningTokens
   into.cost += from.cost
+  into.nanoAiu += from.nanoAiu
+  into.billedRequests += from.billedRequests
+  into.unbilledCost += from.unbilledCost
   return into
+}
+
+/**
+ * Copilot bills in AI credits: an AI credit costs $0.01, and calls report their charge in nano-AIU,
+ * billionths of a credit. Copilot clients show that charge and do not price tokens themselves.
+ */
+export const NANO_AIU_PER_CREDIT = 1_000_000_000
+export const USD_PER_CREDIT = 0.01
+export const nanoAiuToCredits = (nanoAiu: number) => nanoAiu / NANO_AIU_PER_CREDIT
+export const nanoAiuToUsd = (nanoAiu: number) => nanoAiuToCredits(nanoAiu) * USD_PER_CREDIT
+
+/** Whether Copilot reported the charge of every call (`complete`), some (`partial`) or none (`unavailable`). */
+export type AiCreditsStatus = "complete" | "partial" | "unavailable"
+
+export function aiCreditsStatus(u: Pick<PhaseUsage, "requestCount"> & Partial<Pick<PhaseUsage, "billedRequests">>): AiCreditsStatus {
+  const billed = u.billedRequests ?? 0
+  if (billed === 0) return u.requestCount === 0 ? "complete" : "unavailable"
+  return billed >= u.requestCount ? "complete" : "partial"
+}
+
+/**
+ * What calls cost in USD: Copilot's charge where it reported one, and the standard-rate estimate,
+ * less `discount`, for the rest. Usage recorded before charges were captured counts as unbilled.
+ */
+export function chargedUsd(u: Pick<PhaseUsage, "cost"> & Partial<Pick<PhaseUsage, "nanoAiu" | "unbilledCost">>, discount = 0): number {
+  const nano = u.nanoAiu ?? 0
+  const unbilled = u.unbilledCost ?? (nano ? 0 : u.cost)
+  return nanoAiuToUsd(nano) + unbilled * (1 - discount)
 }
 
 /** Why a committed first pass was not reviewed. */
@@ -110,7 +158,11 @@ export type FusionEvent =
         /** Failed phase-free Single only, which has no phase failure record. */
         failureReason?: string
         errorMessage?: string
-        /** The same totals with estimated cost (this plugin's addition; Copilot reports AI units). */
+        /** Copilot's reported charge for the turn's calls, in nano-AIU. */
+        totalNanoAiu: number
+        /** Whether every call reported its charge; zero is not a claim of free usage unless `complete`. */
+        aiCreditsStatus: AiCreditsStatus
+        /** The same totals with the standard-rate cost estimate (this plugin's addition). */
         usage: PhaseUsage
       }
     }

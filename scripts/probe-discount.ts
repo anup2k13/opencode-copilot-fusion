@@ -4,7 +4,8 @@
  *
  * Makes no chat or completion requests, so it bills nothing. It calls:
  *   GET  /models            which models carry billing.auto_discount (Auto/Fusion pool) and promos
- *   GET  /meta              server-advertised Auto/Fusion tiers and their promotions
+ *   GET  /meta              server-advertised Auto/Fusion tiers (`auto`) and promotions
+ *                           (`service_messages`), with the API version the Copilot CLI sends
  *   POST /auto              per tier (balance, hydrafusion, hydrafusion-max): selected model,
  *                           discounted_costs (which models the minted session token discounts)
  *   POST /models/session    legacy Auto token: available_models + discounted_costs, with and
@@ -16,6 +17,8 @@
  * `gh auth token`. Default models: gpt-6.2-sol claude-opus-5.5
  */
 const API_VERSION = "2026-08-01"
+/** The Copilot CLI runtime requests `/meta` with this API version. */
+const META_API_VERSION = "2026-09-21"
 const token = process.env.COPILOT_GITHUB_TOKEN ?? process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN
 if (!token) {
   console.error("Set COPILOT_GITHUB_TOKEN (a PAT with the Copilot Requests permission, or `gh auth token`).")
@@ -74,10 +77,17 @@ const pool = list.filter((x) => x.billing?.auto_discount !== undefined).map((x) 
 console.log(`  Auto/Fusion pool (auto_discount set): ${pool.join(", ") || "none"}\n`)
 
 console.log("== GET /meta")
-const meta = await call(base, "/meta")
-const tiers: any[] = meta.json?.auto?.tiers ?? meta.json?.tiers ?? []
+const meta = await call(base, "/meta", { headers: { "X-GitHub-Api-Version": META_API_VERSION } })
+const auto = meta.json?.auto ?? meta.json ?? {}
+const tiers: any[] = auto.tiers ?? []
 if (!meta.ok) console.log(`  ${meta.status} ${meta.text}`)
-for (const t of tiers) console.log(`  tier ${t.id} type=${t.type} fusionTier=${t.fusion_tier ?? t.fusionTier ?? "-"} enabled=${t.status?.enabled} promo=${JSON.stringify(t.billing?.promo ?? null)}`)
+else console.log(`  keys=${JSON.stringify(Object.keys(meta.json ?? {}))} default_tier=${auto.default_tier ?? auto.defaultTier ?? "-"}`)
+for (const t of tiers)
+  console.log(
+    `  tier ${t.id} (${t.display_name ?? t.displayName ?? ""}) type=${t.type} tier_level=${t.tier_level ?? t.tierLevel ?? "-"} enabled=${t.status?.enabled} pickerVisible=${t.status?.pickerVisible ?? t.status?.picker_visible ?? "-"}${t.status?.reason ? ` reason=${t.status.reason}` : ""}${t.status?.message ? ` "${t.status.message}"` : ""}`,
+  )
+for (const m of (meta.json?.service_messages ?? meta.json?.serviceMessages ?? []) as any[])
+  console.log(`  message ${m.id} kind=${m.kind} discount_percent=${m.discount_percent ?? "-"} ${m.starts_at ?? ""}..${m.ends_at ?? ""} applies_to=${JSON.stringify(m.applies_to ?? [])} "${m.message ?? ""}"`)
 console.log("")
 
 for (const tier of ["balance", "hydrafusion", "hydrafusion-max"]) {

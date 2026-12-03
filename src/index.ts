@@ -8,6 +8,7 @@
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { ModelHealth } from "./core/health.ts"
 import { FusionLanguageModel, COMMAND_MARK, KIND_HEADER, type FusionDeps } from "./core/fusion-model.ts"
+import { BackgroundJobs } from "./core/jobs.ts"
 import { findModel } from "./core/router.ts"
 import { SessionStore } from "./core/state.ts"
 import { availableFusionTiers, fusionModelName, fusionTierDescription, type AutoTierMetadata, type CopilotPlan, type FusionTier } from "./core/tiers.ts"
@@ -82,6 +83,32 @@ export default Plugin.define({
     const sessions = new SessionStore(storage)
     const health = new ModelHealth()
 
+    // Background work, from OpenCode's job list: a first pass that leaves some running is committed
+    // unreviewed (awaiting_background_work), as Copilot does. Without the job stream, the tool calls
+    // that start background work stand in for it.
+    const jobs = new BackgroundJobs()
+    const stopJobs = new AbortController()
+    void (async () => {
+      let backoff = 1_000
+      while (!stopJobs.signal.aborted) {
+        try {
+          // Transport activity (keepalives included) shows the stream is connected.
+          const stream = ctx.event.subscribe({ types: ["experimental.job.updated"], signal: stopJobs.signal, onActivity: () => (jobs.live = true) })
+          for await (const event of stream) {
+            jobs.live = true
+            backoff = 1_000
+            if (event.type === "experimental.job.updated") jobs.update(event.data.info)
+          }
+        } catch {}
+        jobs.disconnect()
+        if (stopJobs.signal.aborted) break
+        await new Promise((resolve) => setTimeout(resolve, backoff))
+        backoff = Math.min(backoff * 2, 60_000)
+      }
+    })()
+    // When a session goes idle, OpenCode lists the work still running: it corrects a missed update.
+    await ctx.session.hook("experimental.idle", (evt) => jobs.reconcile(evt.sessionID, evt.background)).catch(() => undefined)
+
     const deps: FusionDeps = {
       providerID: PROVIDER_ID,
       pool: async () => {
@@ -96,6 +123,7 @@ export default Plugin.define({
       health,
       plan: () => live.plan,
       autoTiers: () => live.autoTiers,
+      backgroundJobs: (sessionID, since) => jobs.count(sessionID, since),
       command: (input) => runCommand({ ...input, sessions, settings: settings(), plan: live.plan, autoTiers: live.autoTiers }),
       // COPILOT_FUSION_DEBUG=<file> appends every Fusion event as a JSON line.
       onEvent: process.env.COPILOT_FUSION_DEBUG
@@ -173,7 +201,10 @@ export default Plugin.define({
       })
     })
 
-    return () => clearInterval(timer)
+    return () => {
+      clearInterval(timer)
+      stopJobs.abort()
+    }
   },
 })
 

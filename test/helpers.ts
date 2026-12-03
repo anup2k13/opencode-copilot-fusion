@@ -24,6 +24,8 @@ export interface Script {
   fail?: Error & { statusCode?: number }
   /** Runs when the call starts, before `fail` is thrown (e.g. to abort the turn). */
   onCall?: () => void
+  /** Copilot's charge for the call, in nano-AIU; null reports none. Defaults to `Models.charge`. */
+  nanoAiu?: number | null
 }
 
 export interface Call {
@@ -36,6 +38,8 @@ export interface Call {
 /** Scripted models: each call to a model takes its next script; review calls default to approve. */
 export class Models {
   readonly calls: Call[] = []
+  /** Charge every call reports (`copilot_usage.total_nano_aiu`), unless its script says otherwise. */
+  charge?: number
   private readonly scripts = new Map<string, Script[]>()
   script(model: string, ...s: Script[]) {
     this.scripts.set(model, [...(this.scripts.get(model) ?? []), ...s])
@@ -57,10 +61,13 @@ export class Models {
         const s = self.next(model.id, true)
         s.onCall?.()
         if (s.fail) throw s.fail
+        const charge = s.nanoAiu === undefined ? self.charge : (s.nanoAiu ?? undefined)
         return {
           content: [{ type: "text", text: s.text ?? '{"assessment":"approve","score":5,"feedback":""}' }],
           finishReason: { unified: "stop", raw: "stop" },
           usage: usage(100, 20),
+          // Copilot reports the charge in the response body, as the providers keep it.
+          response: { body: charge === undefined ? { id: "r" } : { id: "r", copilot_usage: { total_nano_aiu: charge } } },
           warnings: [],
         }
       },
@@ -70,9 +77,14 @@ export class Models {
         s.onCall?.()
         if (s.fail) throw s.fail
         const parts: LanguageModelV3StreamPart[] = [{ type: "stream-start", warnings: [] }]
+        const raw = !!options.includeRawChunks
+        const charge = s.nanoAiu === undefined ? self.charge : (s.nanoAiu ?? undefined)
+        if (raw) parts.push({ type: "raw", rawValue: { choices: [{ delta: {} }] } })
         if (s.reasoning) parts.push({ type: "reasoning-start", id: "r" }, { type: "reasoning-delta", id: "r", delta: s.reasoning }, { type: "reasoning-end", id: "r" })
         if (s.text) parts.push({ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: s.text }, { type: "text-end", id: "t" })
         if (s.tool) parts.push({ type: "tool-call", toolCallId: `call-${self.calls.length}`, toolName: s.tool.name, input: JSON.stringify(s.tool.input) })
+        // Copilot reports the charge beside the usage, on the frame that carries it.
+        if (raw) parts.push({ type: "raw", rawValue: { choices: [], usage: { prompt_tokens: 1000, completion_tokens: 200 }, ...(charge === undefined ? {} : { copilot_usage: { total_nano_aiu: charge } }) } })
         parts.push({ type: "finish", finishReason: { unified: s.tool ? "tool-calls" : "stop", raw: undefined }, usage: usage(1000, 200) })
         return { stream: new ReadableStream({ start: (c) => (parts.forEach((p) => c.enqueue(p)), c.close()) }) }
       },
@@ -151,7 +163,7 @@ export async function step(
   prompt: LanguageModelV3Prompt,
   tier = "standard",
   session = "s1",
-  opts: { kind?: "primary" | "compaction" | "title" | "generate"; signal?: AbortSignal } = {},
+  opts: { kind?: "primary" | "compaction" | "title" | "generate"; signal?: AbortSignal; includeRawChunks?: boolean } = {},
 ): Promise<StepOutput> {
   const { stream } = await lm.doStream({
     prompt,
@@ -159,6 +171,7 @@ export async function step(
     providerOptions: { "copilot-fusion": { fusionTier: tier } },
     headers: { "x-opencode-session-id": session, "x-copilot-fusion-kind": opts.kind ?? "primary" },
     abortSignal: opts.signal,
+    includeRawChunks: opts.includeRawChunks,
   })
   const parts: LanguageModelV3StreamPart[] = []
   const reader = stream.getReader()

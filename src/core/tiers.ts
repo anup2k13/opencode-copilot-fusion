@@ -122,6 +122,20 @@ export function fusionPromoDiscount(plan: CopilotPlan, now = Date.now(), promo?:
  * Server-advertised routing preferences, the account-bound Auto tier metadata Copilot clients
  * read (Copilot SDK `AutoTierMetadata`): which preferences exist, which Fusion effort level each
  * serves, whether the account may use it, and any promotion attached to it.
+ *
+ * Copilot serves them from `GET /meta`, as the Copilot CLI runtime reads it:
+ *
+ *     { "models": [...],
+ *       "auto": { "default_tier": "balance", "provider_id": "...",
+ *                 "tiers": [{ "id": "hydrafusion", "display_name": "...", "description": "...", "type": "fusion",
+ *                             "tier_level": "...", "status": { "enabled": true, "pickerVisible": true, "reason": "...", "message": "..." } }] },
+ *       "service_messages": [{ "id": "...", "kind": "promotion", "message": "...", "discount_percent": 30,
+ *                              "starts_at": "...", "ends_at": "...", "show_banner": true,
+ *                              "applies_to": [{ "type": "auto_tier", "id": "hydrafusion" }] }] }
+ *
+ * Field names are read in either casing. The SDK's own shape (`billing.promo` on a tier,
+ * `fusionTier`) is accepted too. Which effort level a preference serves is the runtime's binding
+ * (see `fusionTierRoutingIds`), not a server field.
  */
 export interface AutoTierPromo {
   /** 0-100. 0 or absent: an announcement only, no discount. */
@@ -136,10 +150,14 @@ export interface AutoTierPromo {
 export interface AutoTierDescriptor {
   /** Routing ID sent unchanged as `tier` on `POST /auto`. */
   id: string
+  displayName?: string
   /** Fusion effort level this preference serves, when it serves one. */
   fusionTier?: FusionTier
   enabled: boolean
   pickerVisible: boolean
+  /** Why the preference is unavailable, when it is: machine-readable, then for people. */
+  reason?: string
+  statusMessage?: string
   promo?: AutoTierPromo
 }
 
@@ -148,44 +166,74 @@ export interface AutoTierMetadata {
   tiers: AutoTierDescriptor[]
 }
 
+type Json = Record<string, unknown>
+const obj = (v: unknown): Json | undefined => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : undefined)
+/** The first present field among the names given, e.g. snake_case and camelCase spellings. */
+const field = (o: Json | undefined, ...names: string[]) => {
+  for (const n of names) if (o && o[n] !== undefined && o[n] !== null) return o[n]
+  return undefined
+}
 const str = (v: unknown) => (typeof v === "string" && v ? v : undefined)
 const time = (v: unknown) => {
   const t = typeof v === "string" ? Date.parse(v) : typeof v === "number" ? v : NaN
   return Number.isFinite(t) ? t : undefined
 }
 
-/** Reads Auto tier metadata in either wire casing (`fusion_tier` or `fusionTier`); undefined when absent. */
+function parsePromo(p: Json): AutoTierPromo {
+  const percent = field(p, "discount_percent", "discountPercent")
+  return {
+    discountPercent: typeof percent === "number" && Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 0,
+    startsAt: time(field(p, "starts_at", "startsAt")),
+    endsAt: time(field(p, "ends_at", "endsAt")),
+    message: str(p.message),
+  }
+}
+
+/** Promotions Copilot sends as service messages, by the routing preference they apply to. */
+function promosByTier(messages: unknown): Map<string, AutoTierPromo> {
+  const out = new Map<string, AutoTierPromo>()
+  if (!Array.isArray(messages)) return out
+  for (const raw of messages) {
+    const m = obj(raw)
+    if (!m || (m.kind !== undefined && m.kind !== "promotion")) continue
+    const targets = field(m, "applies_to", "appliesTo")
+    if (!Array.isArray(targets)) continue
+    for (const t of targets) {
+      const target = obj(t)
+      const id = target ? str(target.id) : str(t)
+      const type = target ? str(target.type) : undefined
+      if (id && (type === undefined || type === "auto_tier") && !out.has(id)) out.set(id, parsePromo(m))
+    }
+  }
+  return out
+}
+
+/** Reads Auto tier metadata from a `/meta` response (or its `auto` block alone); undefined when absent. */
 export function parseAutoTierMetadata(raw: unknown): AutoTierMetadata | undefined {
-  if (!raw || typeof raw !== "object") return undefined
-  const r = raw as Record<string, unknown>
-  const auto = (r.auto && typeof r.auto === "object" ? r.auto : r) as Record<string, unknown>
+  const r = obj(raw)
+  if (!r) return undefined
+  const auto = obj(r.auto) ?? r
   if (!Array.isArray(auto.tiers)) return undefined
+  const promos = promosByTier(field(r, "service_messages", "serviceMessages"))
   const tiers: AutoTierDescriptor[] = []
   for (const item of auto.tiers) {
-    if (!item || typeof item !== "object") continue
-    const t = item as Record<string, unknown>
-    const id = str(t.id)
-    if (!id) continue
-    const status = (t.status && typeof t.status === "object" ? t.status : {}) as Record<string, unknown>
-    const billing = (t.billing && typeof t.billing === "object" ? t.billing : {}) as Record<string, unknown>
-    const p = billing.promo && typeof billing.promo === "object" ? (billing.promo as Record<string, unknown>) : undefined
-    const percent = p ? (p.discountPercent ?? p.discount_percent) : undefined
+    const t = obj(item)
+    const id = t && str(t.id)
+    if (!t || !id) continue
+    const status = obj(t.status) ?? {}
+    const promo = obj(obj(t.billing)?.promo)
     tiers.push({
       id,
-      fusionTier: normalizeFusionTier(t.fusionTier ?? t.fusion_tier) ?? aliases[id.toLowerCase()],
+      displayName: str(field(t, "display_name", "displayName")),
+      fusionTier: normalizeFusionTier(field(t, "fusionTier", "fusion_tier")) ?? aliases[id.toLowerCase()],
       enabled: status.enabled !== false,
-      pickerVisible: (status.pickerVisible ?? status.picker_visible) !== false,
-      promo: p
-        ? {
-            discountPercent: typeof percent === "number" && Number.isFinite(percent) ? percent : 0,
-            startsAt: time(p.startsAt ?? p.starts_at),
-            endsAt: time(p.endsAt ?? p.ends_at),
-            message: str(p.message),
-          }
-        : undefined,
+      pickerVisible: field(status, "pickerVisible", "picker_visible") !== false,
+      reason: str(status.reason),
+      statusMessage: str(status.message),
+      promo: promo ? parsePromo(promo) : promos.get(id),
     })
   }
-  return tiers.length ? { defaultTier: str(auto.defaultTier ?? auto.default_tier), tiers } : undefined
+  return tiers.length ? { defaultTier: str(field(auto, "default_tier", "defaultTier")), tiers } : undefined
 }
 
 /**
@@ -203,6 +251,12 @@ export function routingIdsFor(tier: FusionTier, meta?: AutoTierMetadata): string
     if (!listed || listed.enabled) ids.push(id)
   }
   return ids
+}
+
+/** Why the server does not offer an effort level, in its words, when it said. */
+export function unavailableReason(tier: FusionTier, meta?: AutoTierMetadata): string | undefined {
+  const own = meta?.tiers.filter((t) => t.fusionTier === tier) ?? []
+  return own.find((t) => !t.enabled && t.statusMessage)?.statusMessage ?? own.find((t) => !t.enabled && t.reason)?.reason
 }
 
 /** The server's promotion for an effort level, when it attached one. */

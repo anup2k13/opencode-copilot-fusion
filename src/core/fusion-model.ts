@@ -34,6 +34,8 @@ import type {
 import { estimateCost, type PoolModel } from "./catalog.ts"
 import {
   addUsage,
+  aiCreditsStatus,
+  chargedUsd,
   emptyUsage,
   formatReview,
   phaseLabel,
@@ -144,6 +146,12 @@ export interface FusionDeps {
   plan(): CopilotPlan
   /** Server-advertised routing preferences: routing IDs and promotions per effort level. */
   autoTiers?(): AutoTierMetadata | undefined
+  /**
+   * Background jobs (shells, subagents, Code Mode, media) the session started at or after `since`
+   * that are still running, from OpenCode's job list. Undefined when the job list is not observed,
+   * in which case the tool calls that start background work stand in for it.
+   */
+  backgroundJobs?(sessionID: string, since: number): number | undefined
   onEvent?(sessionID: string, event: FusionEvent): void
   onTurn?(sessionID: string, record: TurnRecord): void
   /** Answers a `/fusion` command locally. */
@@ -269,8 +277,16 @@ const READ_ONLY_TOOL = /^(read|glob|grep|list|ls|webfetch|websearch|codesearch|s
 
 const NO_SCORES: CapabilityScores = { reasoning: 0, codeGen: 0, debugging: 0, toolUse: 0 }
 
-/** A tool call that leaves work running after it returns: a background shell or subagent. */
-function startsBackgroundWork(input: unknown): boolean {
+/** OpenCode's subagent tool: subagents always run in the background and report back when idle. */
+const SUBAGENT_TOOL = "subagent"
+
+/**
+ * A tool call that leaves work running after it returns: a subagent, or a command started with
+ * `background: true` (OpenCode's shell tool; `run_in_background` in other tool sets). Used only when
+ * OpenCode's job list is not observed; it cannot see a command that moved to the background on timeout.
+ */
+function startsBackgroundWork(toolName: string, input: unknown): boolean {
+  if (toolName === SUBAGENT_TOOL) return true
   let value = input
   if (typeof value === "string") {
     try {
@@ -294,11 +310,27 @@ function failureOf(error: unknown): { failureReason: string; errorMessage?: stri
   return { failureReason, errorMessage: (error as Error | undefined)?.message?.slice(0, 200) }
 }
 
-function toUsage(u: LanguageModelV3Usage | undefined, model: PoolModel): PhaseUsage {
+/**
+ * Copilot's charge for a call, in nano-AIU. Copilot reports it beside the usage, as
+ * `copilot_usage.total_nano_aiu`, on the stream frame that carries the usage (the final Chat
+ * Completions chunk, Anthropic's `message_delta`, or the Responses API's completed `response`) and
+ * on a non-streamed response body.
+ */
+export function copilotCharge(frame: unknown): number | undefined {
+  const at = (o: unknown) => {
+    const usage = o && typeof o === "object" ? (o as Record<string, unknown>).copilot_usage : undefined
+    const n = usage && typeof usage === "object" ? (usage as Record<string, unknown>).total_nano_aiu : undefined
+    return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined
+  }
+  return at(frame) ?? at(frame && typeof frame === "object" ? (frame as Record<string, unknown>).response : undefined)
+}
+
+function toUsage(u: LanguageModelV3Usage | undefined, model: PoolModel, charge?: number): PhaseUsage {
   const input = u?.inputTokens.total ?? 0
   const cached = u?.inputTokens.cacheRead ?? 0
   const cacheWrite = u?.inputTokens.cacheWrite ?? 0
   const output = u?.outputTokens.total ?? 0
+  const cost = estimateCost(model, { input, cachedInput: cached, output, cacheWrite }) ?? 0
   return {
     requestCount: 1,
     inputTokens: input,
@@ -306,7 +338,10 @@ function toUsage(u: LanguageModelV3Usage | undefined, model: PoolModel): PhaseUs
     cachedTokens: cached,
     cacheWriteTokens: cacheWrite,
     reasoningTokens: u?.outputTokens.reasoning ?? 0,
-    cost: estimateCost(model, { input, cachedInput: cached, output, cacheWrite }) ?? 0,
+    cost,
+    nanoAiu: charge ?? 0,
+    billedRequests: charge === undefined ? 0 : 1,
+    unbilledCost: charge === undefined ? cost : 0,
   }
 }
 
@@ -610,16 +645,23 @@ export class FusionLanguageModel implements LanguageModelV3 {
       ...ctx.options,
       prompt: ctx.prompt,
       headers: undefined,
+      // Raw frames carry Copilot's charge for the call.
+      includeRawChunks: true,
       maxOutputTokens: ctx.options.maxOutputTokens ? Math.min(ctx.options.maxOutputTokens, binding.model.output) : undefined,
       providerOptions: this.deps.providerOptions(binding.model, binding.effort),
     })
     const reader = stream.getReader()
+    let charge: number | undefined
     for (;;) {
       const { value, done } = await reader.read()
       if (done) break
       if (value.type === "stream-start") continue
       if (value.type === "error") throw value.error
-      if (value.type === "finish" && usage) addUsage(usage, toUsage(value.usage, binding.model))
+      if (value.type === "raw") {
+        charge = copilotCharge(value.rawValue) ?? charge
+        if (!ctx.options.includeRawChunks) continue
+      }
+      if (value.type === "finish" && usage) addUsage(usage, toUsage(value.usage, binding.model, charge))
       ctx.out.part(value)
     }
   }
@@ -930,6 +972,16 @@ export class FusionLanguageModel implements LanguageModelV3 {
     }
   }
 
+  /**
+   * Whether a first pass ended with background work still running. OpenCode's job list decides when
+   * the plugin observes it: work the turn started and that has not finished. Otherwise, the tool
+   * calls that start background work stand in for it.
+   */
+  private leftBackgroundWork(sessionID: string, turn: Turn, phase: Phase): boolean {
+    const running = this.deps.backgroundJobs?.(sessionID, turn.startedAt)
+    return running === undefined ? phase.backgroundToolCalls > 0 : running > 0
+  }
+
   private phaseBase(turn: Turn, phase: Phase) {
     return {
       fusionId: turn.fusionId,
@@ -992,8 +1044,9 @@ export class FusionLanguageModel implements LanguageModelV3 {
 
       // The phase produced its final answer.
       const durationMs = this.now() - phase.startedAt
+      // A staged phase is a first pass (Cascade primary or Critique draft).
+      const leftBackgroundWork = phase.staged && this.leftBackgroundWork(sessionID, turn, phase)
       if (phase.tracked) {
-        // A staged phase is a first pass (Cascade primary or Critique draft).
         const firstPass = phase.staged
         this.emit(sessionID, {
           type: "assistant.fusion_phase_completed",
@@ -1005,7 +1058,7 @@ export class FusionLanguageModel implements LanguageModelV3 {
             durationMs,
             usage: phase.usage,
             readOnly: firstPass && phase.toolCalls > 0 && phase.mutatingToolCalls === 0 ? true : undefined,
-            endedWithBackgroundWork: firstPass && phase.backgroundToolCalls > 0 ? true : undefined,
+            endedWithBackgroundWork: firstPass && leftBackgroundWork ? true : undefined,
           },
         }, phase.staged ? out : undefined, pool)
         phase.closed = true
@@ -1022,7 +1075,7 @@ export class FusionLanguageModel implements LanguageModelV3 {
       const plan = turn.plan!
       const skip: ReviewSkippedReason | undefined = turn.selectionChanged
         ? "selection_changed"
-        : phase.backgroundToolCalls > 0
+        : leftBackgroundWork
           ? "awaiting_background_work"
           : settings.review.skipReadOnly && turn.toolCalls > 0 && turn.mutatingToolCalls === 0
             ? "read_only_first_pass"
@@ -1107,6 +1160,8 @@ export class FusionLanguageModel implements LanguageModelV3 {
         ...ctx.options,
         prompt,
         headers: undefined,
+        // Raw frames carry Copilot's charge for the call; they are not passed on.
+        includeRawChunks: true,
         maxOutputTokens: ctx.options.maxOutputTokens ? Math.min(ctx.options.maxOutputTokens, binding.model.output) : undefined,
         providerOptions: this.deps.providerOptions(binding.model, binding.effort),
       })
@@ -1121,6 +1176,7 @@ export class FusionLanguageModel implements LanguageModelV3 {
       let bytes = 0
       let reportedBytes = 0
       let finish: Extract<LanguageModelV3StreamPart, { type: "finish" }> | undefined
+      let charge: number | undefined
       const ids = new Map<string, string>()
       const rename = (id: string) => {
         let v = ids.get(id)
@@ -1150,7 +1206,9 @@ export class FusionLanguageModel implements LanguageModelV3 {
         switch (part.type) {
           case "stream-start":
           case "response-metadata":
+            break
           case "raw":
+            charge = copilotCharge(part.rawValue) ?? charge
             break
           case "error":
             throw part.error
@@ -1175,7 +1233,7 @@ export class FusionLanguageModel implements LanguageModelV3 {
           case "tool-call": {
             toolCalls += 1
             if (!READ_ONLY_TOOL.test(part.toolName)) mutating += 1
-            if (startsBackgroundWork(part.input)) background += 1
+            if (startsBackgroundWork(part.toolName, part.input)) background += 1
             if (p.tracked) {
               const activityId = stableHash(`${turn.fusionId}:${part.toolCallId}`)
               turn.pendingTools.set(part.toolCallId, activityId)
@@ -1195,7 +1253,7 @@ export class FusionLanguageModel implements LanguageModelV3 {
         }
       }
       if (!finish) throw new Error(`${binding.model.name} ended without finishing`)
-      const usage = toUsage(finish.usage, binding.model)
+      const usage = toUsage(finish.usage, binding.model, charge)
       addUsage(p.usage, usage)
       addUsage(turn.usage, usage)
       addUsage(out.usage, usage)
@@ -1280,7 +1338,7 @@ export class FusionLanguageModel implements LanguageModelV3 {
         providerOptions: this.deps.providerOptions(binding.model, binding.effort),
       })
       const text = result.content.map((c) => (c.type === "text" ? c.text : "")).join("")
-      addUsage(usage, toUsage(result.usage, binding.model))
+      addUsage(usage, toUsage(result.usage, binding.model, copilotCharge(result.response?.body)))
       addUsage(turn.usage, usage)
       addUsage(out.usage, usage)
       this.deps.health.succeed(binding.model.id)
@@ -1341,6 +1399,8 @@ export class FusionLanguageModel implements LanguageModelV3 {
       requestCount: turn.usage.requestCount,
       reasoningEffort: phaseFree ? turn.phase.binding.effort : undefined,
       ...extra,
+      totalNanoAiu: turn.usage.nanoAiu,
+      aiCreditsStatus: aiCreditsStatus(turn.usage),
       usage: { ...turn.usage },
     }
   }
@@ -1408,8 +1468,9 @@ export class FusionLanguageModel implements LanguageModelV3 {
     }
     // A turn that ran on the routing fallback routes again next time.
     if (turn.degradedReason === "route_failed") state.rerouteNext = true
+    // Copilot's charge where it reported one; elsewhere the estimate, with the promotion on routed calls.
     const discount = fusionPromoDiscount(this.deps.plan(), this.now(), promoFor(turn.tier, this.deps.autoTiers?.()))
-    const routedCost = turn.models.filter((m) => m.routed).reduce((n, m) => n + m.usage.cost, 0)
+    const routedUnbilled = turn.models.filter((m) => m.routed).reduce((n, m) => n + m.usage.unbilledCost, 0)
     const record: TurnRecord = {
       fusionId: turn.fusionId,
       at: turn.startedAt,
@@ -1421,7 +1482,9 @@ export class FusionLanguageModel implements LanguageModelV3 {
       models: turn.models,
       durationMs: this.now() - turn.startedAt,
       usage: { ...turn.usage },
-      discountedCost: turn.usage.cost - routedCost * discount,
+      discountedCost: chargedUsd(turn.usage) - routedUnbilled * discount,
+      promoDiscount: discount,
+      aiCreditsStatus: aiCreditsStatus(turn.usage),
     }
     state.history.push(record)
     await this.deps.sessions.save(state)
@@ -1453,6 +1516,8 @@ export class FusionLanguageModel implements LanguageModelV3 {
         primaryModel: turn.plan?.primaryModel ?? turn.phase.binding.model.id,
         primaryModelName: displayName(pool, turn.plan?.primaryModel ?? turn.phase.binding.model.id),
         estimatedCostUsd: Number(turn.usage.cost.toFixed(6)),
+        totalNanoAiu: turn.usage.nanoAiu,
+        aiCreditsStatus: aiCreditsStatus(turn.usage),
       },
     }
   }

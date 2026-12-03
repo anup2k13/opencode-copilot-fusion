@@ -5,7 +5,8 @@
  */
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { FusionRouterUnavailableError } from "../src/core/fusion-model.ts"
+import { copilotCharge, FusionRouterUnavailableError } from "../src/core/fusion-model.ts"
+import { runCommand } from "../src/status.ts"
 import { HARD, harness, MEDIUM, Models, Router, settings, step, user, withToolResults } from "./helpers.ts"
 
 const REJECT = '{"assessment":"revise","score":2,"feedback":"The flag is never parsed.","defect":{"target":"src/cli.ts","evidence":"argv not read"}}'
@@ -125,6 +126,40 @@ describe("review skipped", () => {
     const completed = of(events, "session.fusion_completed")[0]!.data
     expect(completed.reviewSkippedReason).toBe("awaiting_background_work")
     expect(completed.awaitingBackgroundWork).toBe(true)
+  })
+
+  test("without OpenCode's job list, a subagent call counts as background work", async () => {
+    const plan = await planFor(MEDIUM, "high")
+    const models = new Models().script(plan.primaryModel, { tool: { name: "subagent", input: { description: "write the tests", prompt: "..." } } }, { text: "A subagent is writing the tests." })
+    const { lm, events } = harness({ models })
+    const s1 = await step(lm, [user(MEDIUM)], "high")
+    await step(lm, withToolResults([user(MEDIUM)], s1), "high")
+    expect(of(events, "session.fusion_completed")[0]!.data.reviewSkippedReason).toBe("awaiting_background_work")
+  })
+
+  test("OpenCode's job list decides: work still running skips review, even when no tool asked for the background", async () => {
+    const plan = await planFor(MEDIUM, "high")
+    // A foreground command that moved to the background when its timeout ran out.
+    const models = new Models().script(plan.primaryModel, { tool: { name: "shell", input: { command: "npm test" } } }, { text: "The tests are still running." })
+    const h = harness({ models })
+    const asked: [string, number][] = []
+    h.deps.backgroundJobs = (sessionID, since) => (asked.push([sessionID, since]), 1)
+    const s1 = await step(h.lm, [user(MEDIUM)], "high")
+    await step(h.lm, withToolResults([user(MEDIUM)], s1), "high")
+    expect(asked.at(-1)![0]).toBe("s1")
+    expect(of(h.events, "assistant.fusion_phase_completed")[0]!.data.endedWithBackgroundWork).toBe(true)
+    expect(of(h.events, "session.fusion_completed")[0]!.data.reviewSkippedReason).toBe("awaiting_background_work")
+  })
+
+  test("OpenCode's job list decides: background work that already finished does not skip review", async () => {
+    const plan = await planFor(MEDIUM, "high")
+    const models = new Models().script(plan.primaryModel, { tool: { name: "shell", input: { command: "make", background: true } } }, { text: "Built and fixed." })
+    const h = harness({ models })
+    h.deps.backgroundJobs = () => 0
+    const s1 = await step(h.lm, [user(MEDIUM)], "high")
+    await step(h.lm, withToolResults([user(MEDIUM)], s1), "high")
+    expect(h.models.calls.some((c) => c.kind === "generate")).toBe(true)
+    expect(of(h.events, "session.fusion_completed")[0]!.data.reviewSkippedReason).toBeUndefined()
   })
 })
 
@@ -275,6 +310,66 @@ describe("compaction", () => {
     await step(h.lm, [user("Summarize the conversation so far.")], "max", "s1", { kind: "compaction" })
     expect(router.calls).toHaveLength(1)
     expect(h.models.calls[0]!.model).toBe("claude-opus-5.5")
+  })
+})
+
+describe("AI credits", () => {
+  test("Copilot's charge is read where each wire API reports it", () => {
+    expect(copilotCharge({ choices: [], usage: {}, copilot_usage: { total_nano_aiu: 1200 } })).toBe(1200)
+    expect(copilotCharge({ type: "response.completed", response: { usage: {}, copilot_usage: { total_nano_aiu: 7 } } })).toBe(7)
+    expect(copilotCharge({ type: "message_delta", usage: { output_tokens: 3 } })).toBeUndefined()
+    expect(copilotCharge({ copilot_usage: { total_nano_aiu: -1 } })).toBeUndefined()
+    expect(copilotCharge(undefined)).toBeUndefined()
+  })
+
+  test("the completion reports Copilot's charge for every call, and the record uses it", async () => {
+    const models = new Models()
+    models.charge = 2_000_000_000
+    const h = harness({ models })
+    await step(h.lm, [user(MEDIUM)], "high")
+    // Raw frames are requested for the charge and are not passed on.
+    expect(h.models.calls.filter((c) => c.kind === "stream").every((c) => c.options.includeRawChunks === true)).toBe(true)
+    const completed = of(h.events, "session.fusion_completed")[0]!.data
+    expect(completed).toMatchObject({ requestCount: 2, totalNanoAiu: 4_000_000_000, aiCreditsStatus: "complete" })
+    expect(of(h.events, "assistant.fusion_phase_completed").map((e) => e.data.usage.nanoAiu)).toEqual([2_000_000_000, 2_000_000_000])
+    const record = (await h.deps.sessions.get("s1")).history.at(-1)!
+    expect(record.aiCreditsStatus).toBe("complete")
+    expect(record.discountedCost).toBeCloseTo(0.04, 10)
+    const status = await runCommand({ sessionID: "s1", args: "status", pool: h.pool, modelId: "fusion", sessions: h.deps.sessions, settings: settings(), plan: "pro_plus" })
+    expect(status).toContain("charged 4.00 AI credits ($0.040), as reported by Copilot")
+  })
+
+  test("a turn where some calls reported no charge is partial; the rest is estimated", async () => {
+    const plan = await planFor(MEDIUM, "high")
+    const models = new Models().script(plan.judgeModel, { text: '{"assessment":"approve","score":5,"feedback":""}', nanoAiu: null })
+    models.charge = 1_000_000_000
+    const h = harness({ models })
+    await step(h.lm, [user(MEDIUM)], "high")
+    const completed = of(h.events, "session.fusion_completed")[0]!.data
+    expect(completed).toMatchObject({ totalNanoAiu: 1_000_000_000, aiCreditsStatus: "partial" })
+    const record = (await h.deps.sessions.get("s1")).history.at(-1)!
+    const judge = record.models.find((m) => m.phase === "Review pass")!
+    expect(record.discountedCost).toBeCloseTo(0.01 + judge.usage.cost, 10)
+  })
+
+  test("without reported charges the status is unavailable, not a zero charge", async () => {
+    const h = harness()
+    await step(h.lm, [user("what does this function do?")])
+    const completed = of(h.events, "session.fusion_completed")[0]!.data
+    expect(completed).toMatchObject({ totalNanoAiu: 0, aiCreditsStatus: "unavailable" })
+    const status = await runCommand({ sessionID: "s1", args: "status", pool: h.pool, modelId: "fusion", sessions: h.deps.sessions, settings: settings(), plan: "pro_plus" })
+    expect(status).toContain("Copilot reported no charge")
+  })
+
+  test("titles and compaction pass raw frames on only when OpenCode asked for them", async () => {
+    const models = new Models()
+    models.charge = 5
+    const h = harness({ models })
+    const quiet = await step(h.lm, [user("Generate a title for this conversation: fix the CLI")], "standard", "s1", { kind: "title" })
+    expect(quiet.parts.some((p) => p.type === "raw")).toBe(false)
+    expect(h.models.calls.at(-1)!.options.includeRawChunks).toBe(true)
+    const verbose = await step(h.lm, [user("Generate a title for this conversation: fix the CLI")], "standard", "s1", { kind: "title", includeRawChunks: true })
+    expect(verbose.parts.some((p) => p.type === "raw")).toBe(true)
   })
 })
 

@@ -2,7 +2,7 @@
  * `/fusion` command: status, models used, pool, and a per-session model of choice.
  */
 import { classRank, type PoolModel } from "./core/catalog.ts"
-import { formatDuration } from "./core/events.ts"
+import { aiCreditsStatus, chargedUsd, formatDuration, nanoAiuToCredits, type PhaseUsage } from "./core/events.ts"
 import type { FusionSettings } from "./core/fusion-model.ts"
 import { findModel, parseChoice } from "./core/router.ts"
 import type { SessionStore, TurnRecord } from "./core/state.ts"
@@ -10,16 +10,40 @@ import { fusionModelName, fusionPromoDiscount, fusionTierLabel, promoFor, type A
 
 const usd = (n: number) => (n === 0 ? "$0" : n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(3)}`)
 const tok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
+const credits = (nanoAiu: number) => {
+  const c = nanoAiuToCredits(nanoAiu)
+  return `${c === 0 ? "0" : c < 0.01 ? c.toFixed(4) : c.toFixed(2)} AI credits`
+}
+
+/** A model's cost: Copilot's reported charge when every call reported one, else marked as an estimate. */
+function costCell(u: PhaseUsage, discount: number): string {
+  const status = aiCreditsStatus(u)
+  if (status === "complete" && u.requestCount > 0) return `${usd(chargedUsd(u))} (${credits(u.nanoAiu)})`
+  return `~${usd(chargedUsd(u, discount))}${status === "partial" ? " (partly reported)" : ""}`
+}
+
+function totalLine(t: TurnRecord): string {
+  const tokens = `${tok(t.usage.inputTokens)} in (${tok(t.usage.cachedTokens)} cached) · ${tok(t.usage.outputTokens)} out`
+  switch (t.aiCreditsStatus ?? "unavailable") {
+    case "complete":
+      return `Total: ${tokens} · charged ${credits(t.usage.nanoAiu)} (${usd(t.discountedCost)}), as reported by Copilot · ${usd(t.usage.cost)} at standard token rates`
+    case "partial":
+      return `Total: ${tokens} · ${usd(t.discountedCost)}: ${credits(t.usage.nanoAiu)} reported by Copilot for ${t.usage.billedRequests} of ${t.usage.requestCount} calls, the rest estimated`
+    default:
+      return `Total: ${tokens} · Copilot reported no charge; est. ${usd(t.usage.cost)} at standard rates, ${usd(t.discountedCost)} after the Fusion promotion on routed calls`
+  }
+}
 
 function turnBlock(t: TurnRecord, i: number): string {
   const lines = [`**${i}. ${fusionModelName(t.tier)} · ${t.pattern === "follow_up" ? "Follow-up" : t.pattern[0]!.toUpperCase() + t.pattern.slice(1)}** · ${t.outcome} · ${formatDuration(t.durationMs)}${t.ruleId ? ` · rule \`${t.ruleId}\`` : ""}${t.reviewSkippedReason ? ` · review skipped (${t.reviewSkippedReason.replaceAll("_", " ")})` : ""}`]
-  lines.push("", "| Model | Pass | Verdict | Billing | In | Out | Est. cost |", "|---|---|---|---|---|---|---|")
+  lines.push("", "| Model | Pass | Verdict | Billing | In | Out | Cost |", "|---|---|---|---|---|---|---|")
   for (const m of t.models) {
     lines.push(
-      `| ${m.name} | ${m.phase} | ${m.verdict === "accept" ? "accepted" : m.verdict === "reject" ? "changes requested" : ""} | ${m.routed ? "Copilot-routed" : "standard rate"} (${m.selection}) | ${tok(m.usage.inputTokens)} | ${tok(m.usage.outputTokens)} | ${usd(m.usage.cost)} |`,
+      `| ${m.name} | ${m.phase} | ${m.verdict === "accept" ? "accepted" : m.verdict === "reject" ? "changes requested" : ""} | ${m.routed ? "Copilot-routed" : "standard rate"} (${m.selection}) | ${tok(m.usage.inputTokens)} | ${tok(m.usage.outputTokens)} | ${costCell(m.usage, m.routed ? (t.promoDiscount ?? 0) : 0)} |`,
     )
   }
-  lines.push("", `Total: ${tok(t.usage.inputTokens)} in (${tok(t.usage.cachedTokens)} cached) · ${tok(t.usage.outputTokens)} out · est. ${usd(t.usage.cost)} at standard rates, ${usd(t.discountedCost)} after the Fusion promotion on routed calls`)
+  lines.push("", totalLine(t))
+  if (t.aiCreditsStatus !== "complete") lines.push("", "_~ marks an estimate from published token prices; Copilot's own charge is on your GitHub billing page._")
   return lines.join("\n")
 }
 

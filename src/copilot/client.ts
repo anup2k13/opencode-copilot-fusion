@@ -11,9 +11,11 @@ import { classFromPrice, familyOf, fromStatic, modelKey, staticEntryFor, type En
 import type { CallMeta, CopilotRouting, LegacySession, RouterAnswer } from "../core/fusion-model.ts"
 import type { ReasoningEffort } from "../core/router.ts"
 import { normalizeRouterScores } from "../core/signals.ts"
-import { normalizePlan, parseAutoTierMetadata, routingIdsFor, type AutoTierMetadata, type CopilotPlan, type FusionTier } from "../core/tiers.ts"
+import { fusionModelName, normalizePlan, parseAutoTierMetadata, routingIdsFor, unavailableReason, type AutoTierMetadata, type CopilotPlan, type FusionTier } from "../core/tiers.ts"
 
 export const API_VERSION = "2026-08-01"
+/** The API version the Copilot CLI runtime sends to `GET /meta`, where Auto tier metadata is served. */
+export const META_API_VERSION = "2026-09-21"
 const USER_API_VERSION = "2025-04-01"
 const ROUTER_TIMEOUT_MS = 5_000
 
@@ -109,13 +111,14 @@ export class CopilotClient implements CopilotRouting {
   }
 
   /**
-   * The routing preferences the server offers this account (`GET /meta`): which Fusion effort
-   * levels exist, the routing ID each binds to, availability, and promotions. Undefined when the
-   * server does not describe them; the built-in bindings and plan table apply then.
+   * The routing preferences the server offers this account (`GET /meta`, as the Copilot CLI reads
+   * them): which preferences exist, availability, and the promotions attached to them. Undefined
+   * when the server does not describe them; the built-in bindings and plan table apply then.
    */
   async autoTiers(): Promise<AutoTierMetadata | undefined> {
     try {
-      this.tierMeta = parseAutoTierMetadata(await this.json<unknown>("/meta", { timeoutMs: 10_000 })) ?? this.tierMeta
+      const body = await this.json<unknown>("/meta", { timeoutMs: 10_000, headers: { "X-GitHub-Api-Version": META_API_VERSION } })
+      this.tierMeta = parseAutoTierMetadata(body) ?? this.tierMeta
     } catch {
       // keep what we had
     }
@@ -147,7 +150,10 @@ export class CopilotClient implements CopilotRouting {
    */
   async route(input: { prompt: string; tier: FusionTier; hasImage: boolean; sessionID: string; signal?: AbortSignal }): Promise<RouterAnswer> {
     const ids = routingIdsFor(input.tier, this.tierMeta)
-    if (!ids.length) throw new CopilotHttpError(`Copilot Fusion ${input.tier} is not available for this account.`, 403)
+    if (!ids.length) {
+      const why = unavailableReason(input.tier, this.tierMeta)
+      throw new CopilotHttpError(`${fusionModelName(input.tier)} is not available for this account${why ? `: ${why}` : "."}`, 403)
+    }
     let lastError: unknown
     for (const routingId of ids) {
       try {

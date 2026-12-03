@@ -2,7 +2,7 @@
  * Per-session Fusion state: the sticky root model, the capability vector the route was anchored
  * on, a pinned model of choice, and a record of recent turns for the status command.
  */
-import type { FusionOutcome, PhaseUsage, ReviewSkippedReason } from "./events.ts"
+import type { AiCreditsStatus, FusionOutcome, PhaseUsage, ReviewSkippedReason } from "./events.ts"
 import type { FollowUpAction, FusionPattern } from "./router.ts"
 import type { CapabilityScores } from "./signals.ts"
 import type { FusionTier } from "./tiers.ts"
@@ -30,7 +30,15 @@ export interface TurnRecord {
   models: ModelUse[]
   durationMs: number
   usage: PhaseUsage
+  /**
+   * What the turn cost in USD: Copilot's reported charge for the calls that reported one, and for
+   * the rest the standard-rate estimate less the Fusion promotion on routed calls.
+   */
   discountedCost: number
+  /** Promotion applied to routed calls without a reported charge (0-1). */
+  promoDiscount?: number
+  /** Whether Copilot reported the charge of every call. Absent on turns recorded before charges were captured. */
+  aiCreditsStatus?: AiCreditsStatus
 }
 
 export interface SessionState {
