@@ -69,7 +69,38 @@ describe("router", () => {
   test("sticky root keeps the previous turn's model when the rule allows its class", () => {
     const plan = route({ ...base, tier: "high", scores: scores(MEDIUM), previousRoot: "claude-sonnet-5" })
     expect(plan.primaryModel).toBe("claude-sonnet-5")
-    expect(plan.selectedRuleId).toBe(plan.ruleId)
+    expect(plan.primarySelection).toBe("sticky")
+    // No workflow was substituted, so the contract leaves selectedRuleId absent.
+    expect(plan.selectedRuleId).toBeUndefined()
+  })
+
+  test("sticky root substitutes a stronger rule's workflow to keep the previous root model", () => {
+    const plan = route({ ...base, tier: "standard", scores: scores("what does this function do?"), previousRoot: "claude-opus-5.5" })
+    expect(plan.ruleId).toBe("standard.light")
+    expect(plan.selectedRuleId).toBe("standard.demanding")
+    expect(plan.primaryModel).toBe("claude-opus-5.5")
+    expect(plan.primarySelection).toBe("sticky")
+  })
+
+  test("sticky root never keeps a weaker model for a harder task", () => {
+    const plan = route({ ...base, tier: "standard", scores: scores(HARD), previousRoot: "gpt-6-luna" })
+    expect(plan.primaryModel).not.toBe("gpt-6-luna")
+    expect(plan.selectedRuleId).toBeUndefined()
+  })
+
+  test("the primary effort is reported as planned; phases normalize it", () => {
+    const plan = route({ ...base, tier: "high", scores: scores(MEDIUM), pins: { primary: parseChoice("claude-opus-5.5#xhigh") } })
+    expect(plan.primaryModel).toBe("claude-opus-5.5")
+    expect(plan.primaryReasoningEffort).toBe("xhigh")
+  })
+
+  test("plans carry the synthetic model, policy and version fields", () => {
+    const plan = route({ ...base, tier: "high", scores: scores(MEDIUM), syntheticModel: "fusion-gpt-6.2-sol", policy: "intelligence" })
+    expect(plan.syntheticModel).toBe("fusion-gpt-6.2-sol")
+    expect(plan.policy).toBe("intelligence")
+    expect(plan.policyVersion).toBeDefined()
+    expect(plan.modelUniverseVersion).toBe(route({ ...base, tier: "standard", scores: scores("hi there") }).modelUniverseVersion)
+    expect(route({ ...base, tier: "max", scores: scores(HARD) }).policy).toBe("hydrafusion-max")
   })
 
   test("subagent turns are forced to Single", () => {

@@ -11,9 +11,11 @@ import { classFromPrice, familyOf, fromStatic, modelKey, staticEntryFor, type En
 import type { CallMeta, CopilotRouting, LegacySession, RouterAnswer } from "../core/fusion-model.ts"
 import type { ReasoningEffort } from "../core/router.ts"
 import { normalizeRouterScores } from "../core/signals.ts"
-import { fusionTierRoutingIds, normalizePlan, type CopilotPlan, type FusionTier } from "../core/tiers.ts"
+import { fusionModelName, normalizePlan, parseAutoTierMetadata, routingIdsFor, unavailableReason, type AutoTierMetadata, type CopilotPlan, type FusionTier } from "../core/tiers.ts"
 
 export const API_VERSION = "2026-08-01"
+/** The API version the Copilot CLI runtime sends to `GET /meta`, where Auto tier metadata is served. */
+export const META_API_VERSION = "2026-09-21"
 const USER_API_VERSION = "2025-04-01"
 const ROUTER_TIMEOUT_MS = 5_000
 
@@ -64,6 +66,8 @@ export interface ClientOptions {
 
 export class CopilotClient implements CopilotRouting {
   private readonly fetchImpl: typeof fetch
+  /** Account-bound Auto tier metadata, once the server has described it. */
+  private tierMeta?: AutoTierMetadata
 
   constructor(
     private readonly auth: () => Promise<CopilotAuth | undefined>,
@@ -101,8 +105,28 @@ export class CopilotClient implements CopilotRouting {
   }
 
   async models(): Promise<CapiModel[]> {
-    const body = await this.json<{ data?: CapiModel[]; models?: CapiModel[] }>("/models", { timeoutMs: 15_000 })
+    const body = await this.json<{ data?: CapiModel[]; models?: CapiModel[]; auto?: unknown }>("/models", { timeoutMs: 15_000 })
+    if (body.auto) this.tierMeta = parseAutoTierMetadata(body) ?? this.tierMeta
     return body.data ?? body.models ?? []
+  }
+
+  /**
+   * The routing preferences the server offers this account (`GET /meta`, as the Copilot CLI reads
+   * them): which preferences exist, availability, and the promotions attached to them. Undefined
+   * when the server does not describe them; the built-in bindings and plan table apply then.
+   */
+  async autoTiers(): Promise<AutoTierMetadata | undefined> {
+    try {
+      const body = await this.json<unknown>("/meta", { timeoutMs: 10_000, headers: { "X-GitHub-Api-Version": META_API_VERSION } })
+      this.tierMeta = parseAutoTierMetadata(body) ?? this.tierMeta
+    } catch {
+      // keep what we had
+    }
+    return this.tierMeta
+  }
+
+  get autoTierMetadata(): AutoTierMetadata | undefined {
+    return this.tierMeta
   }
 
   /** The Copilot plan of the signed-in account, from `copilot_internal/user`. */
@@ -119,15 +143,21 @@ export class CopilotClient implements CopilotRouting {
   }
 
   /**
-   * Copilot's router: picks the model for a prompt under a routing tier and mints the session
-   * token that request bills against. Tries each routing ID the Fusion tier stands for, in order
-   * (High falls back from `hydrafusion` to Auto `intelligence`).
+   * Copilot's router: picks the model for a prompt under a routing preference and mints the session
+   * token that request bills against. Tries each routing ID the Fusion tier stands for, in order:
+   * the server's bindings when it advertised them, else the built-in ones (High falls back from
+   * `hydrafusion` to Auto `intelligence`). The answer names the routing ID that served it.
    */
   async route(input: { prompt: string; tier: FusionTier; hasImage: boolean; sessionID: string; signal?: AbortSignal }): Promise<RouterAnswer> {
+    const ids = routingIdsFor(input.tier, this.tierMeta)
+    if (!ids.length) {
+      const why = unavailableReason(input.tier, this.tierMeta)
+      throw new CopilotHttpError(`${fusionModelName(input.tier)} is not available for this account${why ? `: ${why}` : "."}`, 403)
+    }
     let lastError: unknown
-    for (const tier of fusionTierRoutingIds[input.tier]) {
+    for (const routingId of ids) {
       try {
-        const body: Record<string, unknown> = { prompt: input.prompt.slice(0, 32_000) || "(empty)", tier }
+        const body: Record<string, unknown> = { prompt: input.prompt.slice(0, 32_000) || "(empty)", tier: routingId }
         if (input.hasImage) body.has_image = true
         const r = await this.json<{ session_token: string; expires_at: number; selected_model: { id: string }; hydra_scores?: Record<string, number>; discounted_costs?: Record<string, number> }>("/auto", {
           method: "POST",
@@ -142,10 +172,11 @@ export class CopilotClient implements CopilotRouting {
           expiresAt: r.expires_at * 1000,
           scores: normalizeRouterScores(r.hydra_scores),
           discountedCosts: r.discounted_costs,
+          policy: routingId,
         }
       } catch (error) {
         lastError = error
-        // A tier the account cannot use answers 4xx; try the next binding. Anything else is final.
+        // A preference the account cannot use answers 4xx; try the next binding. Anything else is final.
         if (!(error instanceof CopilotHttpError) || error.statusCode < 400 || error.statusCode >= 500 || error.statusCode === 401) throw error
       }
     }

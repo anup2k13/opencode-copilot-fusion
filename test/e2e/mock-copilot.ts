@@ -1,6 +1,8 @@
 /**
  * A stand-in for the Copilot API, for end-to-end runs of OpenCode with this plugin.
- * Serves /models, /auto and streaming /chat/completions, and logs every model request.
+ * Serves /models, /meta (Auto tier metadata and promotions, in the shape the Copilot CLI runtime
+ * reads), /auto and streaming /chat/completions with Copilot's `copilot_usage` charge, and logs
+ * every model request.
  *
  *   bun test/e2e/mock-copilot.ts <port> <log-file>
  */
@@ -51,6 +53,25 @@ Bun.serve({
     const url = new URL(req.url)
     if (req.headers.get("authorization") !== "Bearer test-token") return new Response("unauthorized", { status: 401 })
     if (url.pathname === "/models") return Response.json({ data: MODELS })
+    if (url.pathname === "/meta") {
+      appendFileSync(log, JSON.stringify({ kind: "meta", apiVersion: req.headers.get("x-github-api-version") }) + "\n")
+      return Response.json({
+        models: MODELS,
+        auto: {
+          default_tier: "balance",
+          provider_id: "github-copilot",
+          tiers: [
+            { id: "balance", display_name: "Balanced", description: "", type: "auto", tier_level: "standard", status: { enabled: true } },
+            { id: "hydrafusion", display_name: "HydraFusion", description: "", type: "fusion", tier_level: "high", status: { enabled: true } },
+            { id: "intelligence", display_name: "Intelligence", description: "", type: "auto", tier_level: "high", status: { enabled: true, pickerVisible: false } },
+            { id: "hydrafusion-max", display_name: "HydraFusion Max", description: "", type: "fusion", tier_level: "max", status: { enabled: true } },
+          ],
+        },
+        service_messages: [
+          { id: "fusion-max-promo", kind: "promotion", message: "30% off Fusion Max", discount_percent: 30, ends_at: "2027-01-01T00:00:00Z", show_banner: true, applies_to: [{ type: "auto_tier", id: "hydrafusion-max" }] },
+        ],
+      })
+    }
     if (url.pathname === "/auto") {
       const body = (await req.json()) as { prompt: string; tier?: string }
       const model = pick(body.prompt, body.tier ?? "balance")
@@ -87,24 +108,26 @@ Bun.serve({
       const id = `chatcmpl-${Math.random().toString(36).slice(2)}`
       const base = { id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: body.model }
       const usage = { prompt_tokens: 1200, completion_tokens: 150, total_tokens: 1350 }
+      // Copilot's charge for the call, beside the usage: 0.25 AI credits, less on a routed session.
+      const copilot_usage = { total_nano_aiu: req.headers.get("copilot-session-token") ? 175_000_000 : 250_000_000 }
       let text: string
       if (review) {
         // Critics ask for one change; the judge approves.
         text = system.includes("You are critic 1")
           ? JSON.stringify({ assessment: "revise", score: 3, feedback: "Also cover the timeout path.", defect: { target: "pool.ts", evidence: "timeout unhandled" } })
           : JSON.stringify({ assessment: "approve", score: 5, feedback: "" })
-        if (!body.stream) return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }], usage })
+        if (!body.stream) return Response.json({ ...base, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }], usage, copilot_usage })
       } else if (body.tools?.length && !hasToolResult && !revising && JSON.stringify(last).includes("[use-tool]")) {
         return sse([
           { ...base, choices: [{ index: 0, delta: { role: "assistant", content: null, tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "README.md" }) } }] }, finish_reason: null }] },
-          { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage },
+          { ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage, copilot_usage },
         ])
       } else {
         text = revising ? `Revised answer from ${body.model}.` : `Answer from ${body.model}.`
       }
       return sse([
         { ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
-        { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
+        { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage, copilot_usage },
       ])
     }
     return new Response("not found", { status: 404 })

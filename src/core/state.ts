@@ -2,8 +2,8 @@
  * Per-session Fusion state: the sticky root model, the capability vector the route was anchored
  * on, a pinned model of choice, and a record of recent turns for the status command.
  */
-import type { PhaseUsage } from "./events.ts"
-import type { FusionPattern } from "./router.ts"
+import type { AiCreditsStatus, FusionOutcome, PhaseUsage, ReviewSkippedReason } from "./events.ts"
+import type { FollowUpAction, FusionPattern } from "./router.ts"
 import type { CapabilityScores } from "./signals.ts"
 import type { FusionTier } from "./tiers.ts"
 
@@ -25,12 +25,20 @@ export interface TurnRecord {
   tier: FusionTier
   pattern: FusionPattern | "follow_up"
   ruleId?: string
-  outcome: string
-  reviewSkippedReason?: "user_halted" | "awaiting_background_work" | "selection_changed" | "read_only_first_pass"
+  outcome: FusionOutcome
+  reviewSkippedReason?: ReviewSkippedReason
   models: ModelUse[]
   durationMs: number
   usage: PhaseUsage
+  /**
+   * What the turn cost in USD: Copilot's reported charge for the calls that reported one, and for
+   * the rest the standard-rate estimate less the Fusion promotion on routed calls.
+   */
   discountedCost: number
+  /** Promotion applied to routed calls without a reported charge (0-1). */
+  promoDiscount?: number
+  /** Whether Copilot reported the charge of every call. Absent on turns recorded before charges were captured. */
+  aiCreditsStatus?: AiCreditsStatus
 }
 
 export interface SessionState {
@@ -40,7 +48,9 @@ export interface SessionState {
   followUpModel?: string
   followUpEffort?: string
   /** Router recommendation for the next user turn. */
-  nextUserTurn?: "reuse_primary" | "reroute"
+  nextUserTurn?: FollowUpAction
+  /** Router recommendation for the next compaction turn. */
+  nextCompactionTurn?: FollowUpAction
   anchorScores?: CapabilityScores
   /** Set after compaction, a natural cache boundary: the next turn routes again. */
   rerouteNext?: boolean

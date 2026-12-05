@@ -1,6 +1,6 @@
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { fromStatic, staticEntryFor, type PoolModel } from "../src/core/catalog.ts"
-import { FusionLanguageModel, type CallMeta, type CopilotRouting, type FusionDeps, type FusionSettings, type RouterAnswer } from "../src/core/fusion-model.ts"
+import { FusionLanguageModel, type CallMeta, type CopilotRouting, type FusionDeps, type FusionSettings, type LegacySession, type RouterAnswer } from "../src/core/fusion-model.ts"
 import { ModelHealth } from "../src/core/health.ts"
 import { SessionStore } from "../src/core/state.ts"
 
@@ -22,6 +22,10 @@ export interface Script {
   reasoning?: string
   tool?: { name: string; input: object }
   fail?: Error & { statusCode?: number }
+  /** Runs when the call starts, before `fail` is thrown (e.g. to abort the turn). */
+  onCall?: () => void
+  /** Copilot's charge for the call, in nano-AIU; null reports none. Defaults to `Models.charge`. */
+  nanoAiu?: number | null
 }
 
 export interface Call {
@@ -34,6 +38,8 @@ export interface Call {
 /** Scripted models: each call to a model takes its next script; review calls default to approve. */
 export class Models {
   readonly calls: Call[] = []
+  /** Charge every call reports (`copilot_usage.total_nano_aiu`), unless its script says otherwise. */
+  charge?: number
   private readonly scripts = new Map<string, Script[]>()
   script(model: string, ...s: Script[]) {
     this.scripts.set(model, [...(this.scripts.get(model) ?? []), ...s])
@@ -53,22 +59,32 @@ export class Models {
       async doGenerate(options) {
         self.calls.push({ model: model.id, meta, options, kind: "generate" })
         const s = self.next(model.id, true)
+        s.onCall?.()
         if (s.fail) throw s.fail
+        const charge = s.nanoAiu === undefined ? self.charge : (s.nanoAiu ?? undefined)
         return {
           content: [{ type: "text", text: s.text ?? '{"assessment":"approve","score":5,"feedback":""}' }],
           finishReason: { unified: "stop", raw: "stop" },
           usage: usage(100, 20),
+          // Copilot reports the charge in the response body, as the providers keep it.
+          response: { body: charge === undefined ? { id: "r" } : { id: "r", copilot_usage: { total_nano_aiu: charge } } },
           warnings: [],
         }
       },
       async doStream(options) {
         self.calls.push({ model: model.id, meta, options, kind: "stream" })
         const s = self.next(model.id)
+        s.onCall?.()
         if (s.fail) throw s.fail
         const parts: LanguageModelV3StreamPart[] = [{ type: "stream-start", warnings: [] }]
+        const raw = !!options.includeRawChunks
+        const charge = s.nanoAiu === undefined ? self.charge : (s.nanoAiu ?? undefined)
+        if (raw) parts.push({ type: "raw", rawValue: { choices: [{ delta: {} }] } })
         if (s.reasoning) parts.push({ type: "reasoning-start", id: "r" }, { type: "reasoning-delta", id: "r", delta: s.reasoning }, { type: "reasoning-end", id: "r" })
         if (s.text) parts.push({ type: "text-start", id: "t" }, { type: "text-delta", id: "t", delta: s.text }, { type: "text-end", id: "t" })
         if (s.tool) parts.push({ type: "tool-call", toolCallId: `call-${self.calls.length}`, toolName: s.tool.name, input: JSON.stringify(s.tool.input) })
+        // Copilot reports the charge beside the usage, on the frame that carries it.
+        if (raw) parts.push({ type: "raw", rawValue: { choices: [], usage: { prompt_tokens: 1000, completion_tokens: 200 }, ...(charge === undefined ? {} : { copilot_usage: { total_nano_aiu: charge } }) } })
         parts.push({ type: "finish", finishReason: { unified: s.tool ? "tool-calls" : "stop", raw: undefined }, usage: usage(1000, 200) })
         return { stream: new ReadableStream({ start: (c) => (parts.forEach((p) => c.enqueue(p)), c.close()) }) }
       },
@@ -82,12 +98,20 @@ export function usage(input: number, output: number) {
 
 export class Router implements CopilotRouting {
   readonly calls: { prompt: string; tier: string }[] = []
-  constructor(public pick: (prompt: string, tier: string) => string | Error) {}
+  /** Legacy Auto session answer, when set. */
+  legacy?: (hints: string[]) => LegacySession | undefined
+  constructor(
+    public pick: (prompt: string, tier: string) => string | Error,
+    private readonly opts: { tokenPerTier?: boolean; policy?: (tier: string) => string } = {},
+  ) {}
   async route(input: { prompt: string; tier: string }): Promise<RouterAnswer> {
     this.calls.push({ prompt: input.prompt, tier: input.tier })
     const r = this.pick(input.prompt, input.tier)
     if (r instanceof Error) throw r
-    return { model: r, sessionToken: `tok-${r}`, expiresAt: Date.now() + 24 * 3600_000 }
+    return { model: r, sessionToken: this.opts.tokenPerTier ? `tok-${r}@${input.tier}` : `tok-${r}`, expiresAt: Date.now() + 24 * 3600_000, policy: this.opts.policy?.(input.tier) }
+  }
+  async legacySession(input: { hints: string[] }): Promise<LegacySession | undefined> {
+    return this.legacy?.(input.hints)
   }
 }
 
@@ -134,12 +158,20 @@ export interface StepOutput {
   finish?: Extract<LanguageModelV3StreamPart, { type: "finish" }>
 }
 
-export async function step(lm: LanguageModelV3, prompt: LanguageModelV3Prompt, tier = "standard", session = "s1"): Promise<StepOutput> {
+export async function step(
+  lm: LanguageModelV3,
+  prompt: LanguageModelV3Prompt,
+  tier = "standard",
+  session = "s1",
+  opts: { kind?: "primary" | "compaction" | "title" | "generate"; signal?: AbortSignal; includeRawChunks?: boolean } = {},
+): Promise<StepOutput> {
   const { stream } = await lm.doStream({
     prompt,
     tools: [{ type: "function", name: "edit", description: "edit", inputSchema: { type: "object" } }, { type: "function", name: "read", description: "read", inputSchema: { type: "object" } }],
     providerOptions: { "copilot-fusion": { fusionTier: tier } },
-    headers: { "x-opencode-session-id": session, "x-copilot-fusion-kind": "primary" },
+    headers: { "x-opencode-session-id": session, "x-copilot-fusion-kind": opts.kind ?? "primary" },
+    abortSignal: opts.signal,
+    includeRawChunks: opts.includeRawChunks,
   })
   const parts: LanguageModelV3StreamPart[] = []
   const reader = stream.getReader()
